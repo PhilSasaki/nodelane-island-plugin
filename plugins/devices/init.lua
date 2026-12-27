@@ -2,8 +2,8 @@
 ==IslandPlugin==
 @id          devices
 @name        显示与设备
-@description 显示蓝牙与 2.4G 无线鼠标、键盘、耳机、手柄等设备电量，并提示无线外设连接、断开
-@version     0.5.8
+@description 显示蓝牙与 2.4G 无线鼠标、键盘、耳机、手柄等设备电量，提示连接和断开，可自定义设备名称、图标和显示数量
+@version     0.5.9
 @author      NodeLane
 @api         1
 @min_host    0.4.15
@@ -17,10 +17,22 @@ type = "color"
 label = "设备强调色"
 default = "#0A84FF"
 
+[display_count]
+type = "select"
+label = "收起时最多显示"
+description = "横排和侧边竖排共用此上限。横排按读数宽度显示，放不下的设备记入 +N。展开列表不受影响。"
+default = 2
+options = [
+    { value = 1, label = "1 台" },
+    { value = 2, label = "2 台" },
+    { value = 3, label = "3 台" },
+    { value = 4, label = "4 台" },
+]
+
 [show_numbers]
 type = "toggle"
 label = "显示数字"
-description = "在收起时的电量圆环旁显示百分比；关闭后只显示圆环。"
+description = "在横排收起时的电量环旁显示百分比。侧边竖排只显示图标和电量环。"
 default = true
 
 [auto_refresh]
@@ -129,20 +141,94 @@ level = "banner"
 ]]
 local devices = require "island.devices"
 local p = require "island.presentation"
-local forms = require "island.forms"
+local ffi = require "ffi"
 local ui, cfg, C = island.ui, {}, island.ui.color
 local color = C.text
 local accent, charged, warning, critical, bolt_ink
+local prefs = island.prefs
+
+local icon_choices = {
+  { value = "auto", label = "跟随设备" },
+  { value = "mouse", label = "鼠标" },
+  { value = "keyboard", label = "键盘" },
+  { value = "gamepad", label = "手柄" },
+  { value = "headphones", label = "头戴式耳机" },
+  { value = "earbuds", label = "耳塞" },
+  { value = "speaker", label = "音箱" },
+  { value = "microphone", label = "麦克风" },
+  { value = "phone", label = "手机" },
+  { value = "camera", label = "摄像头" },
+  { value = "bluetooth", label = "蓝牙" },
+  { value = "file", label = "本地图片" },
+}
+
+-- 文件选择器返回 UTF-8 绝对路径。用宽字符 API 读取本地文件，按宿主的 32 MiB 上限交给 WIC 解码。
+ffi.cdef [[
+  int MultiByteToWideChar(uint32_t, uint32_t, const char *, int, uint16_t *, int);
+  void *CreateFileW(const uint16_t *, uint32_t, uint32_t, void *, uint32_t, uint32_t, void *);
+  int GetFileSizeEx(void *, int64_t *);
+  int ReadFile(void *, void *, uint32_t, uint32_t *, void *);
+  int CloseHandle(void *);
+]]
+local function load_image(path)
+  if not path:match("^%a:[/\\]") or path:find("%z") then return end
+  local wide = ffi.new("uint16_t[?]", #path + 1)
+  if ffi.C.MultiByteToWideChar(65001, 8, path, #path, wide, #path) == 0 then return end
+  local file = ffi.C.CreateFileW(wide, 0x80000000, 1, nil, 3, 0, nil) -- 只读打开已有文件
+  if file == ffi.cast("void *", -1) then return end
+  local length, read = ffi.new("int64_t[1]"), ffi.new("uint32_t[1]")
+  local size = ffi.C.GetFileSizeEx(file, length) ~= 0 and tonumber(length[0]) or 0
+  local buffer
+  if size > 0 and size <= 32 * 1024 * 1024 then
+    buffer = ffi.new("uint8_t[?]", size)
+    if ffi.C.ReadFile(file, buffer, size, read, nil) == 0 then buffer = nil end
+  end
+  ffi.C.CloseHandle(file)
+  if not buffer or read[0] ~= size then return end
+  local ok, image = pcall(ui.image_source, { bytes = ffi.string(buffer, size) })
+  if ok then return image end
+end
+
+-- custom 数组由用户配置，逐字段校验；默认值省略，图片只存路径。
+local function device_option(id, show, values)
+  local opt = { id = id }
+  if show == false then opt.show = false end
+  if type(values.name) == "string" and values.name:find("%S") and not values.name:find("%z") then
+    opt.name = values.name
+  end
+  if values.icon and values.icon ~= "auto" then
+    for _, choice in ipairs(icon_choices) do
+      if choice.value == values.icon then opt.icon = choice.value; break end
+    end
+  end
+  if opt.icon == "file" and type(values.path) == "string" and not values.path:find("%z") then
+    opt.path = values.path
+  end
+  return opt
+end
+
+local options, images = {}, {}
 -- 偏好会话关闭时宿主会清空 ctx.settings；运行配置只保留自己的快照。
 local function configure(settings)
   for key, value in pairs(settings) do cfg[key] = value end
+  -- 相同路径只解码一次，电量刷新和视图构建都不读文件。
+  local previous = images
+  options, images = {}, {}
+  for _, value in ipairs(type(cfg.device_options) == "table" and cfg.device_options or {}) do
+    if type(value) == "table" and type(value.id) == "string" then
+      local opt = device_option(value.id, value.show, value)
+      options[opt.id] = opt
+      if opt.path then
+        images[opt.path] = images[opt.path] or previous[opt.path] or load_image(opt.path)
+      end
+    end
+  end
   -- 配置保留原始色值，读数、图标和圆环复用本次设置生成的前景。
   accent, charged = C.adaptive(cfg.accent), C.adaptive(cfg.battery_color)
   warning, critical = C.adaptive(cfg.warning_color), C.adaptive(cfg.critical_color)
   bolt_ink = C.adaptive(cfg.battery_color, { usage = "icon" })
 end
 configure(island.settings)
-local prefs = island.prefs
 
 local kinds = {
   headphones = { symbol = "Headphones", label = "耳机" },
@@ -207,9 +293,30 @@ local function earbud_icon(key, size, tint)
   end, { key = key })
 end
 
-local function device_icon(item, id, size, tint)
-  local key = "icon:" .. id
-  if item.earbuds then return earbud_icon(key, size, C.icon) end
+-- 始终按原始型号和分体读数识别设备，别名和图标只参与显示。
+local function device_item(dev, kind, parts, opt)
+  local original = type(dev.name) == "string" and dev.name ~= "" and dev.name or kind.label
+  local id = tostring(dev.id or original)
+  opt = opt or options[id] or {}
+  local earbuds = is_earbuds(dev, parts)
+  local icon = opt.icon or (earbuds and "earbuds" or nil)
+  local symbol = (kinds[icon] or kind).symbol
+  -- 偏好列表只支持系统符号；岛上和编辑预览使用双耳塞图形。
+  if icon == "earbuds" then symbol = dev.bluetooth and "Bluetooth" or "Headphones" end
+  return {
+    id = id, source = dev, original = original, name = opt.name or original,
+    icon = icon, symbol = symbol, image = images[opt.path],
+    kind_label = earbuds and "真无线耳机" or dev.kind == "headphones" and "头戴式耳机" or kind.label,
+    battery = dev.battery, parts = parts, charging = dev.charging == true,
+    approximate = dev.approximate == true, show = opt.show ~= false,
+  }
+end
+
+local function device_icon(item, key, size, tint)
+  if item.icon == "file" then
+    return ui.image(item.image, { key = key, size = size, fit = "contain", placeholder = "#00000000" })
+  end
+  if item.icon == "earbuds" then return earbud_icon(key, size, tint or C.icon) end
   return ui.symbol(item.symbol, { key = key, size = size, color = tint })
 end
 
@@ -242,14 +349,6 @@ local function preference_subtitle(item)
   end
   if #parts > 0 then text = text .. "（" .. table.concat(parts, " · ") .. "）" end
   return text .. (item.charging and not charging and " · 充电中" or "")
-end
-
-local function base_device_id(id)
-  if type(id) == "string" and id:sub(1, 4) == "usb:" then
-    local sharp = id:find("#", 5, true)
-    if sharp then return id:sub(1, sharp - 1) end
-  end
-  return id
 end
 
 local function digest(value)
@@ -291,28 +390,28 @@ end
 
 local function compact_ring(item)
   local id = item.id
-  local content
+  if not item.battery and item.charging and not item.icon then return charging_only(id) end
+  local tint = item.icon == "earbuds" and C.icon or accent
+  local content = device_icon(item, "icon:" .. id, item.battery and 12 or 16, tint)
   if item.battery then
-    content = battery_ring(item.battery, battery_tone(item.battery), 22, 3, "ring:" .. id,
-      device_icon(item, id, 12, accent))
-  else
-    if item.charging and not item.earbuds then return charging_only(id) end
-    -- 只有充电盒读数时保留设备图标，不把盒电量当作耳机电量或充电状态。
-    local icon = device_icon(item, id, 16, accent)
-    if not item.charging then return icon end
-    content = ui.zstack { frame = { w = 22, h = 22 }, icon }
+    content = battery_ring(item.battery, battery_tone(item.battery), 22, 3, "ring:" .. id, content)
+  elseif item.charging then
+    -- 只有充电状态时保留自选图标，给闪电留出空间，不画虚假的电量环。
+    content = ui.zstack { frame = { w = 22, h = 22 }, content }
   end
   if not item.charging then return content end
   return ui.zstack { align = "end", content, bolt("bolt:" .. id, true) }
 end
 
-local function connection_alert(dev, spec)
-  if not is_earbuds(dev, normalize_parts(dev.parts)) then return p.alert(spec) end
-  -- p.alert 的 icon 只接收系统符号，耳塞在提示中也使用与电量卡片相同的图形。
+local function connection_alert(dev, kind, spec)
+  local item = device_item(dev, kind, normalize_parts(dev.parts))
+  spec.title, spec.icon = item.name, item.symbol
+  if item.icon ~= "earbuds" and item.icon ~= "file" then return p.alert(spec) end
+  -- p.alert 只接收系统符号，耳塞和本地图片沿用电量卡片的图形。
   local background = spec.background or spec.color
   return {
     compact = {
-      leading = ui.hstack { spacing = p.gap.inline, earbud_icon("icon", p.size.icon, spec.color),
+      leading = ui.hstack { spacing = p.gap.inline, device_icon(item, "icon", p.size.icon, spec.color),
         ui.text(spec.title, { key = "title", color = color.primary, transition = "fade" }) },
       trailing = spec.status,
     },
@@ -322,7 +421,7 @@ local function connection_alert(dev, spec)
         ui.canvas(52, 52, function(g)
           g:rect(0, 0, 52, 52, { corner = 14, color = background })
         end, { opacity = spec.background and 1 or 0.2 }),
-        earbud_icon("icon", 24, spec.color),
+        device_icon(item, "icon", 24, spec.color),
       },
     },
   }
@@ -343,52 +442,28 @@ local function connected_view(dev, kind)
     compact_trailing = ui.text("已连接", { color = C.positive })
     expanded_trailing = ui.symbol("Check", { size = 20, color = C.positive })
   end
-  return connection_alert(dev, {
-    size = "s", icon = kind.symbol or "Bluetooth", color = accent, compact_title = true,
-    title = dev.name, subtitle = "已连接 · " .. kind.label .. (dev.charging == true and " · 充电中" or ""),
+  return connection_alert(dev, kind, {
+    size = "s", color = accent, compact_title = true,
+    subtitle = "已连接 · " .. kind.label .. (dev.charging == true and " · 充电中" or ""),
     status = compact_trailing, trailing = expanded_trailing,
   })
 end
 
 local function disconnected_view(dev, kind)
-  return connection_alert(dev, {
-    size = "s", icon = kind.symbol or "Bluetooth", color = color.secondary, background = p.color.surface,
-    title = dev.name, subtitle = kind.label .. "已断开连接", compact_title = true,
+  return connection_alert(dev, kind, {
+    size = "s", color = color.secondary, background = p.color.surface,
+    subtitle = kind.label .. "已断开连接", compact_title = true,
     status = ui.text("已断开", { color = color.tertiary }),
   })
 end
 
-local function device_options()
-  local map = {}
-  for _, opt in ipairs(type(cfg.device_options) == "table" and cfg.device_options or {}) do
-    if type(opt) == "table" and type(opt.id) == "string" then map[opt.id] = opt end
-  end
-  return map
-end
-
 local function battery_items(rows)
-  local options = device_options()
   local list = {}
   for _, dev in ipairs(rows or {}) do
     local parts = type(dev) == "table" and normalize_parts(dev.parts) or nil
     if type(dev) == "table" and dev.connected ~= false
       and (type(dev.battery) == "number" or (dev.battery == nil and (dev.charging == true or parts))) then
-      local info = kinds[dev.kind] or kinds.wireless
-      local name = type(dev.name) == "string" and dev.name ~= "" and dev.name or info.label
-      local id = tostring(dev.id or name)
-      local opt = options[id] or {}
-      local earbuds = is_earbuds(dev, parts)
-      -- 偏好列表只支持系统符号，仅明确通过蓝牙连接的耳塞才显示蓝牙标识。
-      local symbol = earbuds and dev.bluetooth and "Bluetooth" or info.symbol
-      list[#list + 1] = {
-        id = id, name = name, kind = dev.kind, symbol = symbol,
-        kind_label = earbuds and "真无线耳机" or dev.kind == "headphones" and "头戴式耳机" or info.label,
-        battery = dev.battery,
-        charging = type(dev.charging) == "boolean" and dev.charging or nil,
-        approximate = dev.approximate == true,
-        parts = parts, earbuds = earbuds,
-        show = opt.show ~= false,
-      }
+      list[#list + 1] = device_item(dev, kinds[dev.kind] or kinds.wireless, parts)
     end
   end
   table.sort(list, function(a, b)
@@ -403,7 +478,8 @@ local function same_battery(a, b)
   if #a ~= #b then return false end
   for i = 1, #a do
     local x, y = a[i], b[i]
-    if x.id ~= y.id or x.name ~= y.name or x.kind ~= y.kind or x.symbol ~= y.symbol
+    if x.id ~= y.id or x.name ~= y.name or x.original ~= y.original or x.symbol ~= y.symbol
+      or x.icon ~= y.icon or x.image ~= y.image
       or x.kind_label ~= y.kind_label or x.battery ~= y.battery
       or x.charging ~= y.charging or x.approximate ~= y.approximate
       or not same_parts(x.parts, y.parts) or x.show ~= y.show then
@@ -496,7 +572,7 @@ local function device_row(item, height, paged)
   local id, level = (paged and "page:" or "") .. item.id, item.battery
   local side = math.min(height - 8, 38)
   -- 系统符号自带留白，实心耳塞占满画布，按可见轮廓对齐大小。
-  local icon = device_icon(item, id, side * (item.earbuds and 0.46 or 0.56))
+  local icon = device_icon(item, "icon:" .. id, side * (item.icon == "earbuds" and 0.46 or 0.56))
   if level then
     icon = battery_ring(level, battery_tone(level), side, 3, "ring:" .. id, icon)
   else
@@ -551,6 +627,31 @@ local function device_list(items)
   return #pages == 1 and pages[1] or ui.pager(pages)
 end
 
+-- shortcut: 宿主未向常驻活动提供测量接口，按内置单栏 132 DIP 和实测 caption 字宽计算，接口开放后改用主题实际尺寸。
+local function horizontal_count(items, limit)
+  local width = 0
+  for i = 1, limit do
+    local item, rest = items[i], #items - i
+    -- 电量环和充电标志占 22 DIP，只有分体读数时只显示 16 DIP 图标。
+    width = width + ((item.battery or item.charging) and 22 or 16)
+    if cfg.show_numbers and item.battery then
+      width = width + 2 + 6.2 * #tostring(item.battery) + 9.3 -- 间距、等宽数字、百分号
+    end
+    -- 每多显示一台，+N 也可能少一位或消失。
+    local tail = rest > 0 and 4 + 7.8 + 6.2 * #tostring(rest) or 0
+    if width + tail > 132 then return i - 1 end
+    width = width + 4
+  end
+  return limit
+end
+
+local function append_count(stack, total)
+  if #stack < total then
+    stack[#stack + 1] = ui.text("+" .. (total - #stack), { key = "count", style = "caption",
+      color = color.secondary, shrink = false })
+  end
+end
+
 local function battery_views(state)
   local active = state.devices
   if #active == 0 then
@@ -560,54 +661,36 @@ local function battery_views(state)
       expanded = { size = "s", leading = icon, center = p.titles("设备电量", "暂无设备") },
     }
   end
-  -- 横排、侧边和极简复用同一组图元，+N 展开时移到连接总数。
-  local rings = {}
-  for i = 1, math.min(#active, 5) do rings[i] = compact_ring(active[i]) end
-  local row = { spacing = 6, frame = { w = "fit" } }
-  for i = 1, math.min(#active, 2) do
-    local item = active[i]
-    local tone = battery_tone(item.battery)
-    row[#row + 1] = ui.hstack { spacing = 3, frame = { w = "fit" },
-      rings[i],
-      cfg.show_numbers and item.battery and ui.text(item.battery .. "%", { key = "battery:" .. item.id,
-        style = "label", color = tone, transition = "numeric" }) or nil,
-    }
-  end
-  if #active > 2 then
-    row[#row + 1] = ui.text("+" .. (#active - 2), { key = "count", style = "caption",
-      color = color.secondary })
-  end
-  local compact = { leading = ui.hstack(row) }
-  -- 侧边竖排宽 22 DIP、内容至多 128 DIP：列出所有设备，而不是只画第一台。
-  -- 带百分比时每台占 40 DIP（三台正好 128）；超过三台时省略百分比但保留全部图标（最多五台，多于五台用 +N 收口）。
+  -- 上限只影响收起视图。竖排省略百分比，四个图标和 +N 能放进 128 DIP。
+  local limit = math.min(#active, cfg.display_count)
+  local shown = horizontal_count(active, limit)
+  local style = shown >= 2 and #active > 2 and "caption" or "label"
+  local row = { spacing = 4, frame = { w = "fit" } }
   local vertical = { spacing = 4, align = "center" }
-  local numbers = cfg.show_numbers and #active <= 3
-  local shown = numbers and math.min(#active, 3) or math.min(#active, #active > 5 and 4 or 5)
-  for i = 1, shown do
+  for i = 1, limit do
     local item = active[i]
-    local tone = battery_tone(item.battery)
-    vertical[#vertical + 1] = rings[i]
-    if numbers and item.battery then
-      vertical[#vertical + 1] = ui.text(item.battery .. "%", { key = "battery:" .. item.id,
-        style = "caption", color = tone, transition = "numeric" })
+    vertical[i] = compact_ring(item)
+    if i <= shown then
+      row[i] = ui.hstack { spacing = 2, frame = { w = "fit" }, vertical[i],
+        cfg.show_numbers and item.battery and ui.text(item.battery .. "%", { key = "battery:" .. item.id,
+          style = style, color = battery_tone(item.battery), transition = "numeric" }) or nil,
+      }
     end
   end
-  if #active > shown then
-    vertical[#vertical + 1] = ui.text("+" .. (#active - shown), { key = "count",
-      style = "caption", color = color.secondary })
-  end
-  compact.vertical = ui.vstack(vertical)
   local center = ui.text("共 " .. #active .. " 台设备", { key = "count", style = "label", color = color.secondary })
   if #active > 4 then
-    local summary = { spacing = 6, row[1], row[2] }
-    for i = 3, shown do summary[#summary + 1] = rings[i] end
+    -- 分页器内部不参与迁移，顶栏接收横排读数和仅在竖排出现的图标。
+    local summary = { spacing = 4 }
+    for i = 1, limit do summary[i] = row[i] or vertical[i] end
     summary[#summary + 1] = ui.text("共 " .. #active .. " 台", { key = "count", style = "caption", color = color.secondary })
     center = ui.hstack(summary)
   end
+  append_count(row, #active)
+  append_count(vertical, #active)
   return {
     active = true,
-    compact = compact,
-    minimal = rings[1],
+    compact = { leading = ui.hstack(row), vertical = ui.vstack(vertical) },
+    minimal = vertical[1],
     expanded = {
       size = #active == 1 and "m" or #active == 2 and "l" or "xl", header_height = 32,
       leading = ui.text("设备电量", { style = "subtitle", color = color.primary }),
@@ -639,8 +722,9 @@ local function sample_items()
   }
 end
 
-local known, pending, alerts = {}, {}, {}
-local battery_act, battery_timer, page, save_failed, refreshing, refresh_timeout = nil, nil, nil, nil, false, nil
+local known, pending, alerts, last_slot = {}, {}, {}, {}
+local battery_act, battery_timer, page, refresh_timeout
+local refreshing = false
 local last_rows, last_items
 local low_state, low_alerts = {}, {}
 local have_baseline = false
@@ -715,8 +799,9 @@ local function sync_battery(rows, force, quiet)
   local list = battery_items(rows)
   local changed = not last_items or not same_battery(last_items, list)
   last_items, last_rows = list, rows
-  if changed and page and page:is_open() then page:set {} end
   if not changed and not force then return false end
+  -- 保存后即使显示结果没变（如手选了默认图标），也要退出编辑页。
+  if page and page:is_open() then page:set {} end
   update_low_alerts(list, quiet)
   local active = active_items(list)
   if #active == 0 then
@@ -757,21 +842,27 @@ local function read_devices(refresh, settling_id)
     island.log.warn("读取设备列表失败", err)
     return
   end
-  -- 后台首轮尚未返回时可能是空数组，此时仍需根据首次连接事件推断旧状态。
-  if not have_baseline and #rows > 0 then
-    for _, dev in ipairs(rows) do
-      -- 仅有待结算的设备需要保留防抖窗前的状态；多槽位 USB 接收器同步登记物理根 ID。
-      if dev.id ~= settling_id and not pending[dev.id] then
-        known[dev.id] = dev.connected ~= false or nil
-      end
-      local base_id = base_device_id(dev.id)
-      if base_id ~= dev.id and base_id ~= settling_id and not pending[base_id] and dev.connected ~= false then
-        known[base_id] = true
+  local current, receivers = nil, {}
+  for _, dev in ipairs(rows) do
+    -- 首次枚举不覆盖正在防抖的设备，保留事件到来前的在线状态。
+    if dev.id == settling_id then
+      current = dev
+    elseif not have_baseline and not pending[dev.id] then
+      known[dev.id] = dev.connected ~= false or nil
+    end
+    local root = type(dev.id) == "string" and dev.id:match("^(usb:[^#]*)")
+    if root and dev.connected ~= false then
+      if not have_baseline and root ~= settling_id and not pending[root] then known[root] = true end
+      if known[root] or root == settling_id then
+        -- 仅唯一在线槽位能代表接收器。根行或第二个槽位出现时立即清除旧对应关系。
+        last_slot[root] = root ~= dev.id and not receivers[root] and dev or nil
+        receivers[root] = true
       end
     end
-    have_baseline = true
   end
-  return rows
+  -- 后台首轮尚未返回时可能是空数组，此时仍需根据首次连接事件推断旧状态。
+  if #rows > 0 then have_baseline = true end
+  return rows, current, receivers[settling_id] == true
 end
 
 local function set_refreshing(value, rows)
@@ -796,30 +887,16 @@ end
 local function settle(event)
   local id = event.id
   pending[id] = nil
-  local rows = read_devices(true, id)
+  local rows, dev, online = read_devices(true, id)
   if not rows then
     if not have_baseline and not pending[id] then known[id] = nil end
     return
   end
 
-  -- 断开的设备可能已经移出列表，此时用末次事件中的名称与类别。
-  -- 多槽位 2.4G 接收器在电量快照中可能展开为 `usb:...#<slot>`，按物理根 ID 归并在线状态。
-  local dev, online, slot_matches = event, false, 0
-  local slot_dev
-  for _, row in ipairs(rows) do
-    if row.id == id then
-      dev, online = row, row.connected ~= false
-      slot_matches = 0
-      break
-    elseif base_device_id(row.id) == id and row.connected ~= false then
-      online = true
-      slot_matches = slot_matches + 1
-      slot_dev = row
-    end
-  end
-  if slot_matches == 1 and slot_dev then
-    dev = slot_dev
-  end
+  -- 空快照可能先于断开事件到达，先沿用最后一个唯一槽位的名称和图标。
+  if dev then online = dev.connected ~= false end
+  dev = last_slot[id] or dev or event
+  if not online then last_slot[id] = nil end
   local was_online = known[id] == true
   known[id] = online or nil
   if online == was_online then return end
@@ -902,62 +979,58 @@ island.on("settings", function(settings)
   if last_rows then sync_battery(last_rows, true, true) end
 end)
 
-local function update_device_option(id, show)
-  local options = {}
-  -- 只保存偏离默认值的隐藏项，保留暂时断开的设备选择。
-  for key, opt in pairs(device_options()) do
-    if key ~= id and opt.show == false then
-      options[#options + 1] = opt
-    end
-  end
-  if not show then options[#options + 1] = { id = id, show = false } end
-  return options
-end
-
-local function device_section(ctx)
-  page = ctx.session
-  local items = last_items or {}
-  if #items == 0 then
-    return prefs.section {
-      title = "设备",
-      description = "连接蓝牙或 2.4G 无线鼠标、键盘、耳机、手柄等设备后，可在这里单独选择是否显示。",
-      children = { prefs.row { title = "尚未发现带电量数据的设备", icon = "Battery" } },
-    }
-  end
+local function device_section(edit, save, failure)
   local rows = {}
-  for _, item in ipairs(items) do
-    rows[#rows + 1] = prefs.entity_item {
-      id = digest(item.id),
-      title = item.name,
-      subtitle = preference_subtitle(item),
-      icon = item.symbol,
+  for i, item in ipairs(last_items or {}) do
+    local missing = item.icon == "file" and not item.image
+    rows[i] = prefs.entity_item {
+      id = digest(item.id), title = item.name, subtitle = preference_subtitle(item),
+      -- 列表只支持系统符号，本地图片在编辑页预览。
+      icon = item.icon ~= "file" and item.symbol or nil,
+      badges = missing and { prefs.badge { text = "请重选图片", tone = "warning" } } or nil,
       enabled = item.show,
-      on_toggle = function(value)
-        local options = update_device_option(item.id, value)
-        local ok = pcall(ctx.config.commit, { settings = { device_options = options } })
-        save_failed = not ok
-        if ok then
-          cfg.device_options = options
-          sync_battery(last_rows or {}, true, true)
-        else
-          ctx.session:set {}
-        end
-      end,
+      on_toggle = function(value) save(item.id, value, options[item.id] or {}) end,
+      on_edit = function() edit(item) end,
     }
   end
-  local children = { prefs.collection { items = rows } }
-  if save_failed then
-    table.insert(children, 1, prefs.callout { title = "保存失败，已保留原来的设备设置。", tone = "warning" })
-  end
+  local children = { failure }
+  children[#children + 1] = #rows == 0 and prefs.row { title = "尚未发现带电量数据的设备", icon = "Battery" }
+    or prefs.collection { items = rows }
   return prefs.section {
     title = "设备",
-    description = "关闭后不显示该设备，也不再提醒它的低电量。",
+    description = "点编辑可更改设备名称和图标。关闭后不显示该设备，也不再提醒它的低电量。",
     children = children,
   }
 end
 
-local function refresh_section(ctx)
-  page = ctx.session
+local function device_editor(draft, failure)
+  local item = draft.item
+  local preview = device_item(item.source, kinds[item.source.kind] or kinds.wireless, item.parts, draft)
+  preview.image = draft.image
+  local file = draft.icon == "file"
+  local children = {
+    prefs.island_preview { id = "preview", view = battery_views { devices = { preview } }, accent = accent },
+    prefs.text { id = "name", label = "显示名称", value = draft.name or "",
+      placeholder = "留空使用原名", on_change = "name" },
+    prefs.select { id = "icon", label = "设备图标", options = icon_choices,
+      value = draft.icon or "auto", on_change = "icon" },
+    prefs.file_picker { id = "path", label = "本地图片", value = draft.path or "", visible = file,
+      placeholder = "选择图片，保存后请保留原文件", on_change = "path" },
+  }
+  if file and draft.path and not draft.image then
+    children[#children + 1] = prefs.callout { title = "无法读取图片，请重新选择。", tone = "warning" }
+  end
+  children[#children + 1] = failure
+  return prefs.subview {
+    title = "编辑设备 · " .. item.original, on_close = "cancel", children = children,
+    footer_actions = {
+      prefs.action { label = "取消", on_click = "cancel" },
+      prefs.action { label = "保存", style = "primary", disabled = file and not draft.image, on_click = "save" },
+    },
+  }
+end
+
+local function refresh_section()
   return prefs.section {
     title = "刷新",
     description = "自动刷新按间隔读取设备电量；关闭后仍会响应设备接入、断开，也可随时手动刷新。",
@@ -970,22 +1043,70 @@ local function refresh_section(ctx)
   }
 end
 
-island.preferences { mount = forms.page { tabs = { {
-  id = "devices", title = "显示与设备", children = {
-    device_section,
-    refresh_section,
-    prefs.settings_section { title = "电量显示", keys = { "show_numbers" } },
-    prefs.settings_section {
-      title = "电量阈值与颜色",
-      keys = { "warning", "critical", "battery_color", "warning_color", "critical_color" },
+island.preferences { mount = function(ctx)
+  page = ctx.session
+  local draft, failed
+  local function save(id, show, values)
+    -- 只替换当前设备，原样保留离线设备的设置。全部恢复默认时移除这一条。
+    local list = setmetatable({}, { __island_array = true })
+    for _, opt in ipairs(type(cfg.device_options) == "table" and cfg.device_options or {}) do
+      if type(opt) ~= "table" or opt.id ~= id then list[#list + 1] = opt end
+    end
+    local entry = device_option(id, show, values)
+    if entry.show == false or entry.name or entry.icon then list[#list + 1] = entry end
+    local patch = { device_options = list }
+    failed = not pcall(ctx.config.commit, { settings = patch })
+    if failed then return ctx.session:set {} end
+    if entry.path and values.image then images[entry.path] = values.image end
+    draft = nil
+    configure(patch)
+    sync_battery(last_rows, true, true)
+  end
+  local function edit(item)
+    local opt = options[item.id] or {}
+    draft = { item = item, name = opt.name, icon = opt.icon, path = opt.path, image = item.image }
+    failed = false
+    ctx.session:set {}
+  end
+  return {
+    actions = {
+      name = function(value)
+        draft.name = value:find("%S") and value or nil
+        ctx.session:set {}
+      end,
+      icon = function(value)
+        draft.icon = value ~= "auto" and value or nil
+        ctx.session:set {}
+      end,
+      path = function(value)
+        draft.path, draft.image = value, load_image(value)
+        ctx.session:set {}
+      end,
+      cancel = function()
+        draft, failed = nil, false
+        ctx.session:set {}
+      end,
+      save = function()
+        if draft.icon == "file" and not draft.image then return end
+        save(draft.item.id, draft.item.show, draft)
+      end,
     },
-    prefs.settings_section {
-      title = "提示",
-      keys = { "notify_connect", "show_disconnected", "notify_battery" },
-    },
-    prefs.settings_section { title = "外观", keys = { "accent" } },
-  },
-} } } }
+    view = function()
+      local failure = failed and prefs.callout { title = "保存失败，已保留原来的设备设置。", tone = "warning" } or nil
+      return prefs.page { subview = draft and device_editor(draft, failure), tabs = { {
+        id = "devices", title = "显示与设备", children = draft and {} or {
+          device_section(edit, save, failure),
+          refresh_section(),
+          prefs.settings_section { title = "电量显示", keys = { "display_count", "show_numbers" } },
+          prefs.settings_section { title = "电量阈值与颜色",
+            keys = { "warning", "critical", "battery_color", "warning_color", "critical_color" } },
+          prefs.settings_section { title = "提示", keys = { "notify_connect", "show_disconnected", "notify_battery" } },
+          prefs.settings_section { title = "外观", keys = { "accent" } },
+        },
+      } } }
+    end,
+  }
+end }
 
 island.on("unload", function()
   if battery_timer then battery_timer:cancel() end

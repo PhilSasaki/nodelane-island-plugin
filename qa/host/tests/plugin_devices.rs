@@ -21,8 +21,11 @@ use island_core::{
     },
     arbiter::{Arbiter, ChannelOverride, Owner},
     geometry::Viewport,
-    layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot},
-    prefs::SettingValue,
+    layout::{
+        self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, Primitive, Slot,
+        TextMeasurer,
+    },
+    prefs::{PrefsNode, PrefsPage, SelectValue, SettingType, SettingValue},
     scene::Anchor,
     stage::Input,
     theme::palette::{Role, SurfaceId, Usage},
@@ -46,6 +49,14 @@ fn installation() -> Fixture {
     )
     .unwrap();
     files
+}
+
+fn configure(files: &Fixture, settings: &str) {
+    fs::write(
+        files.dir.join("config.toml"),
+        format!("[plugins.devices.settings]\n{settings}\n"),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -228,6 +239,12 @@ impl Devices {
         Self::from_installation(installation(), startup)
     }
 
+    fn configured(settings: &str) -> Self {
+        let files = installation();
+        configure(&files, settings);
+        Self::from_installation(files, Startup::Ready)
+    }
+
     fn from_installation(files: Fixture, startup: Startup) -> Self {
         let (ready, resume) = (Gate::new(), Gate::new());
         let module = files.dir.join("plugins/island");
@@ -338,7 +355,10 @@ impl Change {
 }
 
 fn alert<'a>(commands: &'a [HostCommand], device: &str, change: Change) -> &'a AlertSnapshot {
-    let id = change.id(device);
+    find_alert(commands, change.id(device), change)
+}
+
+fn find_alert(commands: &[HostCommand], id: AlertId, change: Change) -> &AlertSnapshot {
     let snapshot = commands
         .iter()
         .find_map(|cmd| match cmd {
@@ -361,6 +381,14 @@ fn battery_command(command: &HostCommand) -> bool {
         command,
         HostCommand::Upsert(snapshot) if snapshot.id == ActivityId::new("devices", "battery")
     )
+}
+
+fn next_battery(host: &PluginHost) -> Box<ActivitySnapshot> {
+    let HostCommand::Upsert(snapshot) = support::next(host) else {
+        panic!("缺少设备电量卡片")
+    };
+    assert_eq!(snapshot.id, ActivityId::new("devices", "battery"));
+    snapshot
 }
 
 fn alerts_only(commands: Vec<HostCommand>) -> Vec<HostCommand> {
@@ -490,6 +518,26 @@ fn layouts(a: &AlertSnapshot) -> (Layout, Layout) {
     };
     assert!(span(Slot::CompactTrailing).0 - span(Slot::CompactLeading).1 >= 19.999);
     (compact, expanded)
+}
+
+fn check_alert_identity(alert: &AlertSnapshot, title: &str, icon: &str) {
+    let (compact, expanded) = layouts(alert);
+    symbol(&compact, Slot::CompactLeading, icon);
+    symbol(&expanded, Slot::Leading, icon);
+    check_text(
+        &compact,
+        Slot::CompactLeading,
+        title,
+        TextStyle::Label,
+        Color::TEXT_PRIMARY,
+    );
+    check_text(
+        &expanded,
+        Slot::Center,
+        title,
+        TextStyle::Title,
+        Color::TEXT_PRIMARY,
+    );
 }
 
 fn check_battery(compact: &Layout, expanded: &Layout, percent: u8, color: Color) {
@@ -788,7 +836,7 @@ fn battery_activity_lists_connected_devices_by_charge_and_ends_when_none_remain(
         .expect("battery activity snapshot");
     assert!(snapshot.views.compact_leading.is_some());
     assert!(snapshot.views.minimal.is_some());
-    // 侧边竖排宽 22 DIP：两台设备都要显示，各自保留圆环、设备图标和百分比。
+    // 侧边只保留电量环和图标，完整百分比放在横排。
     let vertical = snapshot
         .views
         .compact_vertical
@@ -798,8 +846,9 @@ fn battery_activity_lists_connected_devices_by_charge_and_ends_when_none_remain(
         panic!("vertical compact must be a VStack");
     };
     assert_eq!((column.spacing, column.align), (4., Align::Center));
-    assert_eq!(column.children.len(), 4);
+    assert_eq!(column.children.len(), 2);
     check_motion(&devices.host, snapshot);
+    let compact = layout::compact(&snapshot.views, 320., CompactKind::Single, None, &Monospace);
     for (i, (percent, value, id)) in [
         ("64%", 0.64, "endpoint/mouse"),
         ("80%", 0.80, "endpoint/headphones"),
@@ -807,11 +856,11 @@ fn battery_activity_lists_connected_devices_by_charge_and_ends_when_none_remain(
     .into_iter()
     .enumerate()
     {
-        let ViewKind::Ring(ring) = &column.children[i * 2].kind else {
+        let ViewKind::Ring(ring) = &column.children[i].kind else {
             panic!("missing device ring {i}: {vertical:?}");
         };
         assert_eq!(
-            column.children[i * 2].common.key,
+            column.children[i].common.key,
             Some(format!("ring:{id}").as_str().into())
         );
         assert!((ring.ring.value - value).abs() < 1e-6);
@@ -820,10 +869,13 @@ fn battery_activity_lists_connected_devices_by_charge_and_ends_when_none_remain(
             center.common.key.as_ref().map(|key| key.0.as_ref()),
             Some(format!("icon:{id}").as_str())
         );
-        let ViewKind::Text(text) = &column.children[i * 2 + 1].kind else {
-            panic!("missing device percent {i}: {vertical:?}");
-        };
-        assert_eq!(&*text.content, percent);
+        check_text(
+            &compact,
+            Slot::CompactLeading,
+            percent,
+            TextStyle::Label,
+            adaptive(Color::SEMANTIC_POSITIVE),
+        );
     }
     let expanded = layout::expanded(
         &snapshot.views,
@@ -879,7 +931,7 @@ fn battery_activity_lists_connected_devices_by_charge_and_ends_when_none_remain(
 
 #[test]
 fn side_vertical_keeps_every_device_icon_when_percentages_do_not_fit() {
-    let mut devices = Devices::new(Startup::Ready);
+    let mut devices = Devices::configured("display_count = 4");
     devices.changed(
         "s.rows = {row('a', true, 'headphones'), row('b', true, 'mouse'),
                    row('c', true, 'keyboard'), row('d', true, 'speaker')};
@@ -908,7 +960,7 @@ fn side_vertical_keeps_every_device_icon_when_percentages_do_not_fit() {
     let ViewKind::VStack(column) = &vertical.kind else {
         panic!("vertical compact must be a VStack");
     };
-    // 四台设备时百分比放不进 128 DIP，仍保留全部四个圆环和设备图标。
+    // 旧配置指定四台时，竖排保留全部四个圆环和设备图标。
     assert_eq!(column.children.len(), 4);
     assert_eq!(snapshot.views.expanded.header_height, Some(32.));
     check_motion(&devices.host, snapshot);
@@ -945,15 +997,146 @@ fn side_vertical_keeps_every_device_icon_when_percentages_do_not_fit() {
     assert_eq!(devices.host.unload("devices"), UnloadResult::Exited);
 }
 
+fn check_compact_readings(s: &ActivitySnapshot, shown: usize, expected: &[&str]) {
+    // Monospace 每字占满一 em。这里按内置字体的数字和符号宽度检查单栏是否裁切。
+    struct ReadingWidth;
+    impl TextMeasurer for ReadingWidth {
+        fn measure(&self, text: &str, style: TextStyle, width: f32, _: u8) -> Size {
+            let em: f32 = text
+                .chars()
+                .map(|c| match c {
+                    '%' => 0.84,
+                    '+' => 0.71,
+                    _ => 0.56,
+                })
+                .sum();
+            let metrics = style.metrics();
+            Size::new((em * metrics.size).min(width), metrics.line_height)
+        }
+    }
+    let compact = layout::compact(&s.views, 320., CompactKind::Single, None, &ReadingWidth);
+    let mut rings = 0;
+    let mut readings = Vec::new();
+    for p in placed(&compact, Slot::CompactLeading) {
+        let width = match &p.paint {
+            Paint::Text(run) => {
+                readings.push(run.text.content.as_ref());
+                ReadingWidth.measure_text(&run.text, f32::MAX, 1).width
+            }
+            Paint::Ring(_) => {
+                rings += 1;
+                22.
+            }
+            _ => continue,
+        };
+        assert!(
+            p.opacity > 0. && p.rect.width + 0.01 >= width,
+            "横排裁切：{p:?}"
+        );
+    }
+    assert_eq!(rings, shown);
+    assert_eq!(readings, expected);
+}
+
+#[test]
+fn compact_limit_counts_each_axis_separately_and_keeps_all_pages() {
+    let devices = Devices::new(Startup::Ready);
+    let spec = &devices.host.plugins()[0];
+    assert_eq!(spec.settings["display_count"].as_integer(), Some(2));
+    let SettingType::Select { options, .. } = &spec.schema.get("display_count").unwrap().kind
+    else {
+        panic!("收起时最多显示应为选择项");
+    };
+    assert_eq!(options.len(), 4);
+    for (opt, count) in options.iter().zip(1..=4) {
+        assert_eq!(opt.value, SelectValue::Integer(count));
+        assert_eq!(opt.label, format!("{count} 台"));
+    }
+    devices.data(
+        "s.rows = {}
+         for i=1,15 do
+           s.rows[i] = row(string.format('%02d', i), true, 'mouse')
+           s.rows[i].battery = 100
+         end",
+    );
+    devices.post("island.devices.battery", None);
+    for (limit, numbers, shown) in [
+        (2, true, 2),
+        (1, true, 1),
+        (3, true, 2),
+        (4, true, 2),
+        (3, false, 3),
+        (4, false, 4),
+    ] {
+        // 首轮用默认值，之后只热更新显示设置，不再发送设备快照。
+        if limit != 2 {
+            let mut settings = spec.settings.clone();
+            settings.insert("display_count".into(), (limit as i64).into());
+            settings.insert("show_numbers".into(), numbers.into());
+            assert!(
+                devices
+                    .host
+                    .send("devices", PluginEvent::Settings(settings))
+            );
+        }
+        let s = next_battery(&devices.host);
+        check_motion(&devices.host, &s);
+        let ViewKind::VStack(column) = &s.views.compact_vertical.as_ref().unwrap().kind else {
+            panic!("缺少侧边竖排")
+        };
+        assert_eq!(column.children.len(), limit + 1);
+        for (i, child) in column.children[..limit].iter().enumerate() {
+            let key = format!("ring:endpoint/{:02}", i + 1);
+            assert_eq!(child.common.key, Some(key.as_str().into()));
+        }
+        let more = format!("+{}", 15 - limit);
+        assert!(matches!(&column.children[limit].kind, ViewKind::Text(t) if *t.content == more));
+        let more = format!("+{}", 15 - shown);
+        let mut labels = vec!["100%"; if numbers { shown } else { 0 }];
+        labels.push(&more);
+        check_compact_readings(&s, shown, &labels);
+        let expanded = layout::expanded(&s.views, s.views.expanded.size, 1920., &Monospace);
+        assert_eq!(
+            placed(&expanded, Slot::Bottom)
+                .filter(|p| matches!(p.paint, Paint::Ring(_)))
+                .count(),
+            15
+        );
+        assert!(placed(&expanded, Slot::Bottom).any(|p| p.page == Some(3)));
+    }
+}
+
+#[test]
+fn compact_row_reflows_as_readings_and_overflow_change() {
+    let devices = Devices::configured("display_count = 4");
+    devices.data(
+        "s.rows = {row('a',true),row('b',true),row('c',true)}
+         for i,v in ipairs(s.rows) do v.battery = i-1 end",
+    );
+    // 三个短读数刚好能排下；读数变宽或需给 +N 留位时，末台移入计数。
+    for (change, shown, expected) in [
+        ("", 3, ["0%", "1%", "2%"]),
+        ("s.rows[3].battery=100", 2, ["0%", "1%", "+1"]),
+        (
+            "s.rows[3].battery=2; s.rows[4]=row('d',true); s.rows[4].battery=3",
+            2,
+            ["0%", "1%", "+2"],
+        ),
+        ("s.rows[4]=nil", 3, ["0%", "1%", "2%"]),
+    ] {
+        devices.data(change);
+        let commands = devices.battery_received();
+        let HostCommand::Upsert(s) = commands.iter().find(|cmd| battery_command(cmd)).unwrap()
+        else {
+            unreachable!()
+        };
+        check_compact_readings(s, shown, &expected);
+    }
+}
+
 #[test]
 fn invalid_config_is_diagnosed_and_dark_accents_reach_both_presentations_unchanged() {
-    let files = installation();
-    fs::write(
-        files.dir.join("config.toml"),
-        "[plugins.devices.settings]\naccent = 42\n",
-    )
-    .unwrap();
-    let mut devices = Devices::from_installation(files, Startup::Ready);
+    let mut devices = Devices::configured("accent = 42");
     assert_eq!(devices.settled(), []);
     assert_eq!(
         devices.host.plugins()[0].settings_diagnostics[0].key,
@@ -1093,11 +1276,27 @@ fn battery_receipts_refresh_open_settings_and_alert_only_on_downward_crossings()
     assert!(session.action(toggle, Some(SettingValue::Bool(false))));
     let failed = prefs::page(&session);
     assert!(forms::notice(forms::section(&failed), "保存失败"));
-    assert_eq!(forms::collection(&failed).0[0].enabled, Some(true));
+    let entry = &forms::collection(&failed).0[0];
+    assert_eq!(entry.enabled, Some(true));
+    // 编辑保存失败也不能发布草稿；重试前可取消并回到原来的设备行。
+    assert!(session.action(entry.on_edit.clone().unwrap(), None));
+    let editor = prefs::page(&session);
+    let editor = forms::change(
+        &session,
+        forms::rows(&editor),
+        "显示名称",
+        SettingValue::String("新名称".into()),
+    );
+    forms::press(&session, &editor, "保存");
+    let error = prefs::page(&session);
+    assert!(forms::notice(forms::rows(&error), "保存失败"));
+    forms::press(&session, &error, "取消");
+    let page = prefs::page(&session);
+    assert_eq!(forms::collection(&page).0[0].title, entry.title);
+    assert!(devices.host.drain().is_empty());
 }
 
-#[test]
-fn toggling_the_last_device_saves_the_choice_and_ends_the_panel() {
+fn editable_mouse() -> Fixture {
     let files = installation();
     fs::create_dir(files.dir.join("plugins/island")).unwrap();
     files.plugin(
@@ -1111,16 +1310,50 @@ fn toggling_the_last_device_saves_the_choice_and_ends_the_panel() {
         }
     "#,
     );
+    files
+}
+
+#[test]
+fn toggling_the_last_device_saves_the_choice_and_ends_the_panel() {
+    let files = editable_mouse();
+    configure(
+        &files,
+        r#"device_options = [
+          {id="m", name="办公鼠标", icon="gamepad"},
+          {id="offline", name="键盘", icon="keyboard", show=false},
+        ]"#,
+    );
     let (mut host, drafts) = files.start_with_drafts();
-    assert!(battery_command(&support::next(&host)));
+    let initial = next_battery(&host);
+    check_device_icon(
+        &layout::minimal(&initial.views, None, &Monospace),
+        "m",
+        Some("\u{E7FC}"),
+    );
     let session = host.router().open_preferences("devices").unwrap().unwrap();
     let mut page = prefs::page(&session);
     for show in [false, true] {
         let toggle = forms::collection(&page).0[0].on_toggle.clone().unwrap();
         assert!(session.action(toggle, Some(SettingValue::Bool(show))));
         let draft = drafts.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(draft.settings.contains_key("device_options"));
+        let options = draft.settings["device_options"].as_array().unwrap();
+        assert_eq!(options.len(), 2);
+        let offline = options
+            .iter()
+            .find(|v| v["id"].as_str() == Some("offline"))
+            .unwrap();
+        assert_eq!(offline["name"].as_str(), Some("键盘"));
+        assert_eq!(offline["icon"].as_str(), Some("keyboard"));
+        assert_eq!(offline["show"].as_bool(), Some(false));
+        let mouse = options
+            .iter()
+            .find(|v| v["id"].as_str() == Some("m"))
+            .unwrap();
+        assert_eq!(mouse["name"].as_str(), Some("办公鼠标"));
+        assert_eq!(mouse["icon"].as_str(), Some("gamepad"));
+        assert_eq!(mouse.get("show").is_none(), show);
         page = prefs::page(&session);
+        assert_eq!(forms::collection(&page).0[0].title, "办公鼠标");
         assert_eq!(forms::collection(&page).0[0].enabled, Some(show));
         let command = support::next(&host);
         if show {
@@ -1143,8 +1376,219 @@ fn toggling_the_last_device_saves_the_choice_and_ends_the_panel() {
             }
         ));
     }
-    assert!(battery_command(&support::next(&host)));
+    let s = next_battery(&host);
+    let expanded = layout::expanded(&s.views, s.views.expanded.size, 1920., &Monospace);
+    check_device_icon(&expanded, "m", Some("\u{E7FC}"));
+    check_text(
+        &expanded,
+        Slot::Bottom,
+        "办公鼠标",
+        TextStyle::Title,
+        Color::TEXT_PRIMARY,
+    );
     assert_eq!(host.unload("devices"), UnloadResult::Exited);
+}
+
+#[test]
+fn device_editor_previews_restores_and_flags_missing_local_images() {
+    let text = |s: &str| SettingValue::String(s.into());
+    let preview = |editor: &PrefsPage| {
+        let PrefsNode::IslandPreview(p) = forms::rows(editor)[0].content() else {
+            panic!("缺少设备预览")
+        };
+        layout::minimal(&p.views, None, &Monospace)
+    };
+    let image = |layout: &Layout| {
+        layout.primitives.iter().find_map(|p| match &p.paint {
+            Paint::Image(img, _) if img.natural.0 > 1 => Some(img.source_hash),
+            _ => None,
+        })
+    };
+    let next_icon =
+        |host: &PluginHost| layout::minimal(&next_battery(host).views, None, &Monospace);
+    let files = editable_mouse();
+    configure(&files, r#"device_options = [{id="m", name="旧名称"}]"#);
+    let path = files.dir.join("鼠标 图标.png");
+    fs::copy("../../plugins/devices/assets/icon.png", &path).unwrap();
+    let (mut host, drafts) = files.start_with_drafts();
+    next_battery(&host);
+    let session = host.router().open_preferences("devices").unwrap().unwrap();
+    let edit = |icon| {
+        let page = prefs::page(&session);
+        let entry = &forms::collection(&page).0[0];
+        assert_eq!(entry.title, "旧名称");
+        assert!(session.action(entry.on_edit.clone().unwrap(), None));
+        let editor = prefs::page(&session);
+        assert_eq!(editor.subview.as_ref().unwrap().title, "编辑设备 · Mouse");
+        let editor = forms::change(&session, forms::rows(&editor), "显示名称", text("办公鼠标"));
+        forms::change(&session, forms::rows(&editor), "设备图标", text(icon))
+    };
+    let editor = edit("keyboard");
+    check_device_icon(&preview(&editor), "m", Some("\u{E765}"));
+    forms::press(&session, &editor, "取消");
+    let editor = edit("file");
+    let editor = forms::change(
+        &session,
+        forms::rows(&editor),
+        "本地图片",
+        text(files.dir.join("plugins/devices.lua").to_str().unwrap()),
+    );
+    assert!(forms::notice(forms::rows(&editor), "无法读取图片"));
+    assert!(editor.subview.as_ref().unwrap().footer_actions[1].disabled);
+    let editor = forms::change(
+        &session,
+        forms::rows(&editor),
+        "本地图片",
+        text(path.to_str().unwrap()),
+    );
+    let source = image(&preview(&editor)).expect("预览应包含解码后的图片");
+    assert!(drafts.try_recv().is_err() && host.drain().is_empty());
+    forms::press(&session, &editor, "保存");
+    let page = prefs::page(&session);
+    assert_eq!(forms::collection(&page).0[0].title, "办公鼠标");
+    let saved = drafts.try_recv().unwrap().settings;
+    let opt = &saved["device_options"][0];
+    assert_eq!(opt["id"].as_str(), Some("m"));
+    assert_eq!(opt["name"].as_str(), Some("办公鼠标"));
+    assert_eq!(opt["icon"].as_str(), Some("file"));
+    assert_eq!(opt["path"].as_str(), path.to_str());
+    assert_eq!(opt.as_table().unwrap().len(), 4);
+    let s = next_battery(&host);
+    check_motion(&host, &s);
+    assert_eq!(
+        image(&layout::minimal(&s.views, None, &Monospace)),
+        Some(source)
+    );
+    let expanded = layout::expanded(&s.views, s.views.expanded.size, 1920., &Monospace);
+    assert_eq!(image(&expanded), Some(source));
+    // 原文件不可读时切换开关也要保留原路径，当前实例继续复用已解码的图标。
+    let moved = path.with_extension("bak");
+    fs::rename(&path, &moved).unwrap();
+    let mut page = page;
+    for show in [false, true] {
+        let toggle = forms::collection(&page).0[0].on_toggle.clone().unwrap();
+        assert!(session.action(toggle, Some(SettingValue::Bool(show))));
+        page = prefs::page(&session);
+        let write = drafts.try_recv().unwrap();
+        assert_eq!(write.settings["device_options"][0]["path"], opt["path"]);
+        if show {
+            assert_eq!(image(&next_icon(&host)), Some(source));
+        } else {
+            assert_eq!(support::next(&host), HostCommand::End(s.id.clone()));
+        }
+    }
+    fs::rename(&moved, &path).unwrap();
+    assert_eq!(host.unload("devices"), UnloadResult::Exited);
+
+    // 新实例应能按原路径重读图片。文件丢失时保留名称、电量环和路径，允许手动恢复默认。
+    configure(
+        &files,
+        &format!("device_options = {}", saved["device_options"]),
+    );
+    let mut host = files.start();
+    assert_eq!(image(&next_icon(&host)), Some(source));
+    assert_eq!(host.unload("devices"), UnloadResult::Exited);
+    fs::remove_file(&path).unwrap();
+    let (mut host, drafts) = files.start_with_drafts();
+    let minimal = next_icon(&host);
+    assert!(
+        minimal
+            .primitives
+            .iter()
+            .any(|p| matches!(&p.paint, Paint::Image(img, _) if img.bgra.as_ref() == [0; 4]))
+    );
+    assert!(
+        minimal
+            .primitives
+            .iter()
+            .any(|p| matches!(p.paint, Paint::Ring(_)))
+    );
+    let session = host.router().open_preferences("devices").unwrap().unwrap();
+    let page = prefs::page(&session);
+    let entry = &forms::collection(&page).0[0];
+    assert_eq!(entry.title, "办公鼠标");
+    assert_eq!(entry.badges[0].text, "请重选图片");
+    assert!(session.action(entry.on_edit.clone().unwrap(), None));
+    let editor = prefs::page(&session);
+    assert!(forms::notice(forms::rows(&editor), "无法读取图片"));
+    let editor = forms::change(&session, forms::rows(&editor), "设备图标", text("auto"));
+    let editor = forms::change(&session, forms::rows(&editor), "显示名称", text(""));
+    forms::press(&session, &editor, "保存");
+    assert_eq!(
+        forms::collection(&prefs::page(&session)).0[0].title,
+        "Mouse"
+    );
+    assert!(
+        drafts.try_recv().unwrap().settings["device_options"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    check_device_icon(&next_icon(&host), "m", Some("\u{E962}"));
+    assert_eq!(host.unload("devices"), UnloadResult::Exited);
+}
+
+#[test]
+fn custom_icons_and_names_follow_ids_and_leave_device_kind_and_low_alerts_intact() {
+    let devices = Devices::configured(
+        r#"display_count = 1
+        device_options = [
+          { id="endpoint/buds", name="通勤", icon="keyboard" },
+          { id="endpoint/other", name=42, icon="unknown" },
+          { id="endpoint/hidden", name=42, show=false },
+        ]"#,
+    );
+    devices.changed(
+        "s.rows={row('buds',true,'headphones'),row('other',true,'headphones'),row('hidden',true,'mouse')}
+         for _,v in ipairs(s.rows) do v.name='AirPods Pro' end
+         s.rows[1].battery=35; s.rows[2].battery=20; s.rows[3].battery=45
+         s.events={s.rows[1]}",
+    );
+    let check_buds = |change| {
+        check_alert_identity(
+            alert(&devices.settled(), "buds", change),
+            "通勤",
+            "\u{E765}",
+        );
+    };
+    check_buds(Connected);
+    devices.post("island.devices.battery", None);
+    let s = next_battery(&devices.host);
+    check_compact_readings(&s, 1, &["20%", "+1"]);
+    check_device_icon(
+        &layout::minimal(&s.views, None, &Monospace),
+        "endpoint/other",
+        None,
+    );
+    let expanded = layout::expanded(&s.views, s.views.expanded.size, 1920., &Monospace);
+    check_device_icon(&expanded, "endpoint/buds", Some("\u{E765}"));
+    check_device_icon(&expanded, "endpoint/other", None);
+    let session = devices
+        .host
+        .router()
+        .open_preferences("devices")
+        .unwrap()
+        .unwrap();
+    let page = prefs::page(&session);
+    let rows = forms::collection(&page).0;
+    assert_eq!(rows[1].title, "通勤");
+    assert_eq!(rows[1].subtitle.as_deref(), Some("真无线耳机 · 35%"));
+    assert!(
+        rows.iter()
+            .any(|v| v.title == "AirPods Pro" && v.enabled == Some(true))
+    );
+    // 隐藏设备不提醒；只因收起数量受限的设备仍以自定义名和警告图标提醒。
+    devices.data("s.rows[3].battery=10");
+    assert!(alerts_only(devices.battery_received()).is_empty());
+    devices.data("s.rows[1].battery=25");
+    let commands = alerts_only(devices.battery_received());
+    let [HostCommand::Alert(low)] = &commands[..] else {
+        panic!("缺少低电量提醒")
+    };
+    assert_eq!(low.channel.as_ref(), "battery_low");
+    check_alert_identity(low, "通勤", "BatteryLow");
+    devices.changed("s.events={row('buds',false,'headphones')}; s.rows={s.rows[2]}");
+    check_buds(Disconnected);
 }
 
 #[test]
@@ -1735,7 +2179,11 @@ fn earbud_columns_distinguish_zero_from_missing_even_in_dense_rows() {
             &compact,
             Slot::CompactLeading,
             "95%",
-            TextStyle::Label,
+            if count > 2 {
+                TextStyle::Caption
+            } else {
+                TextStyle::Label
+            },
             adaptive(Color::SEMANTIC_POSITIVE),
         );
     }
@@ -1825,78 +2273,77 @@ fn gamesir_super_nova_keeps_charging_visible_without_a_percentage() {
 
 #[test]
 fn usb_receiver_hotplug_alerts_handle_single_and_multi_slot_receivers() {
-    let devices = Devices::new(Startup::Ready);
+    let id = r"usb:USB\VID_0B05&PID_1ACE\OMNI";
+    let devices = Devices::configured(&format!(
+        "device_options = [{{id='{id}#mouse', name='Desk', icon='camera'}}, {{id='{id}#kb', name='Keys'}}]"
+    ));
     assert_eq!(devices.settled(), []);
-
-    // Plugging in a multi-slot 2.4G receiver (ROG Omni) whose battery snapshot already expanded
-    // into `#mouse` and `#kb` settles as Connected for the physical receiver and lists both slots.
-    let omni_id = r"usb:USB\VID_0B05&PID_1ACE\OMNI";
-    devices.changed(
+    devices.data(&format!("s.id = [[{id}]]"));
+    devices.data(
         r#"
-        s.events = {{
-            id = "usb:USB\\VID_0B05&PID_1ACE\\OMNI",
-            name = "ROG Omni 2.4G 接收器",
-            kind = "wireless",
-            bluetooth = false,
-            connected = true,
-        }}
-        s.rows = {
-            {
-                id = "usb:USB\\VID_0B05&PID_1ACE\\OMNI#mouse",
-                name = "ROG Harpe Ace",
-                kind = "mouse",
-                bluetooth = false,
-                connected = true,
-                battery = 75,
-            },
-            {
-                id = "usb:USB\\VID_0B05&PID_1ACE\\OMNI#kb",
-                name = "ROG Azoth",
-                kind = "keyboard",
-                bluetooth = false,
-                connected = true,
-                battery = 92,
-                charging = true,
-            },
+        s.receiver = {id=s.id, name="ROG Omni 2.4G 接收器", kind="wireless", bluetooth=false}
+        s.mouse = {
+            id=s.id..'#mouse', name="ROG Harpe Ace", kind="mouse",
+            bluetooth=false, connected=true, battery=75,
+        }
+        s.kb = {
+            id=s.id..'#kb', name="ROG Azoth", kind="keyboard",
+            bluetooth=false, connected=true, battery=92, charging=true,
         }
         "#,
     );
-    let plug_cmds = devices.settled();
-    assert!(devices.battery_received().iter().any(battery_command));
-    let on_id = AlertId::new("devices", &format!("device:on:{omni_id}"));
-    assert!(
-        plug_cmds.iter().any(|c| matches!(c, HostCommand::Alert(a)
-            if a.id == on_id && a.channel.as_ref() == "connected")),
-        "expected connected alert for multi-slot receiver: {plug_cmds:?}"
-    );
+    let on = AlertId::new("devices", &format!("device:on:{id}"));
+    let off = AlertId::new("devices", &format!("device:off:{id}"));
+    let check_end = || {
+        let end = HostCommand::End(ActivityId::new("devices", "battery"));
+        assert_eq!(devices.battery_received(), [end]);
+    };
+    let check = |a: &AlertSnapshot, multi| {
+        if multi {
+            check_alert_identity(a, "ROG Omni 2.4G 接收器", "Bluetooth");
+        } else {
+            check_alert_identity(a, "Desk", "Video");
+        }
+    };
+    // 只有唯一在线槽位可代表接收器；接入后增加第二槽也要清除先前的对应关系。
+    for (multi, add_keyboard) in [(false, false), (true, false), (false, true)] {
+        devices.data(if multi {
+            "s.rows={s.mouse,s.kb}"
+        } else {
+            "s.rows={s.mouse}"
+        });
+        devices.changed("s.receiver.connected=true; s.events={s.receiver}");
+        check(find_alert(&devices.settled(), on.clone(), Connected), multi);
+        if add_keyboard {
+            devices.data("s.rows[2]=s.kb");
+        }
+        let multi = multi || add_keyboard;
+        devices.post("island.devices.battery", None);
+        let s = next_battery(&devices.host);
+        let panel = layout::expanded(&s.views, s.views.expanded.size, 1920., &Monospace);
+        let has_title = |title: &str| {
+            placed(&panel, Slot::Bottom)
+                .any(|p| matches!(&p.paint, Paint::Text(t) if t.text.content.as_ref() == title))
+        };
+        assert!(has_title("Desk"));
+        assert_eq!(has_title("Keys"), multi);
 
-    // Unplugging the physical receiver clears all `#slot` rows, dismisses connected alert,
-    // emits disconnected alert, and ends the battery Activity.
-    devices.changed(
-        r#"
-        s.events = {{
-            id = "usb:USB\\VID_0B05&PID_1ACE\\OMNI",
-            name = "ROG Omni 2.4G 接收器",
-            kind = "wireless",
-            bluetooth = false,
-            connected = false,
-        }}
-        s.rows = {}
-        "#,
-    );
-    let unplug_cmds = devices.settled();
-    let off_id = AlertId::new("devices", &format!("device:off:{omni_id}"));
-    assert!(unplug_cmds.contains(&HostCommand::Dismiss(on_id)));
-    assert!(
-        unplug_cmds.iter().any(|c| matches!(c, HostCommand::Alert(a)
-            if a.id == off_id && a.channel.as_ref() == "disconnected")),
-        "expected disconnected alert on receiver unplug: {unplug_cmds:?}"
-    );
-    assert_eq!(
-        devices.battery_received(),
-        [HostCommand::End(ActivityId::new("devices", "battery"))]
-    );
+        // 单槽先收到空的电量快照，多槽先结算断开事件；两种时序都只结束一次活动。
+        devices.data("s.rows={}");
+        if !multi {
+            check_end();
+        }
+        devices.changed("s.receiver.connected=false; s.events={s.receiver}");
+        let commands = devices.settled();
+        assert_eq!(commands.len(), 2, "{commands:?}");
+        assert!(commands.contains(&HostCommand::Dismiss(on.clone())));
+        check(find_alert(&commands, off.clone(), Disconnected), multi);
+        if multi {
+            check_end();
+        }
+    }
 }
+
 #[test]
 fn refresh_settings_persist_and_manual_refresh_reads_devices() {
     let devices = Devices::new(Startup::Ready);
@@ -1911,6 +2358,11 @@ fn refresh_settings_persist_and_manual_refresh_reads_devices() {
         .unwrap()
         .unwrap();
     let page = prefs::page(&session);
+    assert!(forms::rows(&page).iter().any(|node| matches!(
+        node.content(),
+        PrefsNode::ManagedSettingsSection { title: Some(title), keys: Some(keys) }
+            if title == "电量显示" && keys == &["display_count", "show_numbers"]
+    )));
     let text = format!("{page:?}");
     assert!(
         text.contains("auto_refresh") && text.contains("refresh_interval"),
