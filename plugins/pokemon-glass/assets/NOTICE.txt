@@ -1,0 +1,15 @@
+宝可梦 · 液态玻璃 — 素材来源与权利说明
+
+以下图鉴立绘由 Bulbagarden Archives 收录，原画与角色权利归原权利人所有。
+Pokémon © Nintendo / Creatures Inc. / GAME FREAK inc.
+本主题使用裁切、缩放、调色并叠加装饰的静态版本。与官方无关联。
+这些素材不随仓库代码授权。再次分发前请另行确认使用授权。
+
+pikachu.png    https://archives.bulbagarden.net/wiki/File:0025Pikachu.png
+vaporeon.png   https://archives.bulbagarden.net/wiki/File:0134Vaporeon.png
+sylveon.png    https://archives.bulbagarden.net/wiki/File:0700Sylveon.png
+umbreon.png    https://archives.bulbagarden.net/wiki/File:0197Umbreon.png
+charizard.png  https://archives.bulbagarden.net/wiki/File:0006Charizard.png
+eevee.png      https://archives.bulbagarden.net/wiki/File:0133Eevee-Partner.png
+
+六款玻璃底图、装饰与精灵球图标在本地绘制。

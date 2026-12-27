@@ -18,6 +18,13 @@ pub fn install(id: &str) -> (Files, PathBuf) {
 }
 
 pub fn start(root: &Files) -> (Supervisor, impl Fn() -> Option<Arc<Theme>>) {
+    start_with_router(root, PluginRouter::default())
+}
+
+pub fn start_with_router(
+    root: &Files,
+    router: PluginRouter,
+) -> (Supervisor, impl Fn() -> Option<Arc<Theme>>) {
     let paths = RuntimePaths {
         config_dir: root.dir.clone(),
         development: Some(root.dir.join("plugins")),
@@ -27,7 +34,7 @@ pub fn start(root: &Files) -> (Supervisor, impl Fn() -> Option<Arc<Theme>>) {
     let (tx, rx) = mpsc::channel();
     // SAFETY: 只在隔离目录加载本仓库主题。保留卸载的空快照，不启动桌面取样。
     let host = unsafe {
-        Supervisor::start(paths, PluginRouter::default(), move |input| match input {
+        Supervisor::start(paths, router, move |input| match input {
             Input::Theme(theme) => tx.send(theme).is_ok(),
             _ => true,
         })

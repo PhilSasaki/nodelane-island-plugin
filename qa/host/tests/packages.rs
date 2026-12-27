@@ -8,7 +8,7 @@ mod themes;
 
 use island_core::{
     activity::ChannelPolicy,
-    prefs::{PluginHealth, PreviewRequest},
+    prefs::{PluginHealth, PreviewRequest, window::ThemeStatus},
     stage::{Input, StageEvent},
 };
 use island_script::{PluginRouter, RuntimePaths, Supervisor, discover, managed, package};
@@ -263,14 +263,16 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
             break view;
         }
     };
-    // 扫描结束时 VM 可能仍在执行顶层代码。通过预览回执确认每一代都能处理事件。
+    // 纯主题没有渠道预览，等宿主收到该代的主题快照后才算就绪。
     let plugins = loop {
         let view = next_scan();
         let mut ready = true;
         for id in &ids {
             let plugin = view.plugin(id).unwrap();
             assert_eq!(plugin.health, PluginHealth::Running, "{id}");
-            ready &= id == provider.as_ref() || plugin.capabilities.preview;
+            ready &= id == provider.as_ref()
+                || plugin.capabilities.preview
+                || plugin.theme != ThemeStatus::Unavailable;
             // 离线或缺少硬件计数器时也应有常驻单元，不能只验证预览。
             if matches!(id.as_str(), "network" | "resources") {
                 ready &= !plugin.activities.is_empty();
@@ -295,8 +297,17 @@ fn signed_packages_start_in_an_empty_installation() -> Result<(), Box<dyn std::e
             "无法解码图标：{}",
             spec.id
         );
-        if spec.id == provider.as_ref() && !plugin.capabilities.preview {
-            assert_eq!(plugin.generation, Some(generation));
+        if plugin.theme != ThemeStatus::Unavailable {
+            assert!(
+                spec.tags.iter().any(|tag| tag == "主题"),
+                "{} 缺少主题标签",
+                spec.id
+            );
+        }
+        if !plugin.capabilities.preview {
+            if spec.id == provider.as_ref() {
+                assert_eq!(plugin.generation, Some(generation));
+            }
             assert_eq!(spec.policy.channels.len(), ChannelPolicy::IMPLICIT.len());
             for (name, policy) in ChannelPolicy::IMPLICIT {
                 assert_eq!(spec.policy.channels[name], policy);
