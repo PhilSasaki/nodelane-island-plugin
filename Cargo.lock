@@ -1621,6 +1621,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "island-rss"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "html5ever",
+ "roxmltree",
+ "sha2 0.10.9",
+ "tempfile",
+ "url",
+ "windows",
+]
+
+[[package]]
 name = "island-selection"
 version = "0.1.0"
 dependencies = [

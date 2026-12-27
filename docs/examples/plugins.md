@@ -2,7 +2,7 @@
 
 每个插件独占 `plugins/<id>/`，`init.lua` 是入口，`build.json` 声明发行状态和原生依赖。打包时复制入口同级的 Lua 模块，将 `assets/` 装配为运行目录下的 `<id>.store/`。`store/` 仅存商店展示资料。下表按安装后的路径列出其他随包文件，开发时按同样的结构[装配调试目录](../modules/index.md)。
 
-[自适应配色](../guide/theming.md)从 **宿主 0.4.15** 起可用。天气、AI 额度、系统时间（日历）、股票与期货、快捷打开的当前版本使用[整框按钮](../guide/theming.md#动作范围与分页)，最低要求 **宿主 0.4.16**。本地导入前检查入口的 `@min_host`，使用同版或更高版本的宿主和 CLI。
+[自适应配色](../guide/theming.md)从 **宿主 0.4.15** 起可用。天气、AI 额度、系统时间（日历）、股票与期货、快捷打开、RSS 订阅的当前版本使用[整框按钮](../guide/theming.md#动作范围与分页)，最低要求 **宿主 0.4.16**。本地导入前检查入口的 `@min_host`，使用同版或更高版本的宿主和 CLI。
 
 | 插件 ID | 随包文件 | 可参考的行为 |
 | --- | --- | --- |
@@ -29,15 +29,16 @@
 | [`qq`](qq.md) | `qq_probe.lua`、`qq.store/mail.png` | 好友、群、频道、新邮件和运营活动五类提醒可单独开关，默认全开。提醒时长默认 3 秒，可调为 1–30 秒；点带红点的企鹅查看积压消息，在设置中诊断和修复 Windows 通知通道 |
 | [`quick-shortcuts`](../modules/shortcuts.md) | `island/shortcuts.dll` | 在「快捷打开」设置中添加网址、文件、文件夹、快捷方式或程序，展开后按分组翻页，点击图标打开。可自定义图标和每行列数 |
 | [`quota`](quota.md) | `island/json.dll`、`island/quota.dll`、`quota.store/logos/` | 显示 Codex、Claude Code、Antigravity、TRAE CN、DeepSeek Harness 和 WorkBuddy 等订阅与余额。支持自定义剩余额度阈值与颜色、Magpie 缓存、套餐直连和按账号控制同步 |
+| [`rss`](../modules/rss.md) | `island/rss.dll` | 粘贴 RSS、Atom 地址或网站首页添加订阅，按来源和关键词提醒。点标题读摘要，也可从列表或提醒直接打开原文 |
 | [`stocks`](stocks.md) | `island/json.dll` | 搜索添加 A 股、港股、美股、全球指数与国内外期货。收起自动轮播自选，展开默认每行一只，可切换为两列或三列。午休、收盘保留当日涨跌。支持双源回退、交互分时、盘口深度、到价与涨跌幅提醒、今日静音和低调模式 |
 | `timer` | 无 | 用 FFI 计时。到期时横幅提醒 30 秒，岛上保留「计时结束」，直到点「知道了」复位或点「再来一次」按原预设重新计时。「倒计时」渠道默认为「始终」；设为「按需」后，计时中和到期待处理时自动显示，暂停或复位后恢复按需唤出 |
 | [`translate`](translate.md) | `island/clipboard.dll`、`island/json.dll`、`island/selection.dll`、`island/utf8.dll`、`translate.store/NOTICE.txt` | 拖选或双击文字后点「译」，可选模拟复制兼容取词。Google 和微软翻译免密钥，也支持 DeepL 官方 API，长译文可滚动阅读并复制全文 |
 | [`weather`](weather.md) | `island/json.dll`、`island/location.dll` | 电脑定位或按区县、乡镇搜索选城；默认和风天气（StoneLeaves 匿名接口），可切换小米天气（中国大陆）或 Open-Meteo，所选源获取失败时自动切换其他源，查看实况、逐时和未来六天预报，背景随昼夜和天气变化 |
 | [`wechat`](../modules/wechat.md) | `island/wechat.dll`、`wechat.store/NOTICE.txt` | 通过 UI Automation 读取微信 4.x 会话未读消息，支持按好友、群消息、群聊 `@我`、服务号和公众号单独开关提醒（服务号与公众号默认关闭，提示时长默认 15 秒，1–30 秒动态可调），支持会话头像、已读联动撤回和点击唤醒直达 |
 
-哔哩哔哩、系统时间、FluxDown、足球比分、正在播放、NodeSeek、快捷打开、AI 额度、股票与期货、划词翻译和天气使用宿主 0.4.2 内置的 `island.http`。
+哔哩哔哩、系统时间、FluxDown、足球比分、正在播放、NodeSeek、快捷打开、AI 额度、RSS 订阅、股票与期货、划词翻译和天气使用宿主 0.4.2 内置的 `island.http`。
 
-商店和安装后的 `@icon` 共用 `plugins/<id>/assets/icon.png`。哔哩哔哩使用[客户端下载页](https://app.bilibili.com/)的[小电视图标](https://i0.hdslb.com/bfs/activity-plat/static/20220518/49ddaeaba3a23f61a6d2695de40d45f0/2nqyzFm9He.jpeg)，NodeSeek 使用[首页](https://www.nodeseek.com/)的[站点标识](https://www.nodeseek.com/static/image/favicon/android-chrome-512x512.png)，[FluxDown](https://github.com/zerx-lab/FluxDown/blob/v0.6.14/assets/logo/windows/app_icon.ico) 和 QQ 使用各自的 Windows 客户端图标。邮箱使用白底信封，岛内另绘透明底信封。液态玻璃使用按流体壁纸配色绘制的水滴。随手记使用自绘黄色折角便签，股票与期货使用自绘红绿蜡烛图，输入法指示使用自绘蓝橙双键帽，系统时间使用自绘深蓝表盘与日历角标。AI 额度以 ChatGPT Windows 客户端标志为参考，用 `gpt-image-2.6-sunburst` 生成。其余九枚由同一模型成组生成后分切、调色。
+商店和安装后的 `@icon` 共用 `plugins/<id>/assets/icon.png`。哔哩哔哩使用[客户端下载页](https://app.bilibili.com/)的[小电视图标](https://i0.hdslb.com/bfs/activity-plat/static/20220518/49ddaeaba3a23f61a6d2695de40d45f0/2nqyzFm9He.jpeg)，NodeSeek 使用[首页](https://www.nodeseek.com/)的[站点标识](https://www.nodeseek.com/static/image/favicon/android-chrome-512x512.png)，[FluxDown](https://github.com/zerx-lab/FluxDown/blob/v0.6.14/assets/logo/windows/app_icon.ico) 和 QQ 使用各自的 Windows 客户端图标。邮箱使用白底信封，岛内另绘透明底信封。液态玻璃使用按流体壁纸配色绘制的水滴。随手记使用自绘黄色折角便签，股票与期货使用自绘红绿蜡烛图，输入法指示使用自绘蓝橙双键帽，系统时间使用自绘深蓝表盘与日历角标，RSS 订阅使用自绘橙底白色订阅符号。AI 额度以 ChatGPT Windows 客户端标志为参考，用 `gpt-image-2.6-sunburst` 生成。其余九枚由同一模型成组生成后分切、调色。
 
 各插件为每个 Channel 提供预览，以下内容分别展示。桌面同时最多有一个展开体。
 

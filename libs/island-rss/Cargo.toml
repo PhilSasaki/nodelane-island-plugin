@@ -1,0 +1,17 @@
+[package]
+name = "island-rss"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+html5ever = "0.39"
+roxmltree = "0.21"
+sha2 = "0.10"
+tempfile = "3"
+url = "2"
+windows = { version = "=0.62.2", features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
