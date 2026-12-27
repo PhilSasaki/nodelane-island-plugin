@@ -3,11 +3,12 @@
 @id          translate
 @name        划词翻译
 @description 选中文字后点击光标旁的「译」，将选区发送给所选翻译服务
-@version     0.1.11
+@version     0.1.12
 @author      NodeLane
 @api         1
 @min_host    0.4.15
 @icon        translate.store/icon.png
+@tags        效率 划词 翻译
 ==/IslandPlugin==
 
 ==Settings==

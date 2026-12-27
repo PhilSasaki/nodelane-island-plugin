@@ -3,11 +3,12 @@
 @id          battery
 @name        电池
 @description 电量按需指示与充电、低电量、电量告急分级提醒
-@version     0.1.7
+@version     0.1.8
 @author      NodeLane
 @api         1
 @min_host    0.4.15
 @icon        battery.store/icon.png
+@tags        系统 设备 电量 充电
 ==/IslandPlugin==
 
 ==Settings==

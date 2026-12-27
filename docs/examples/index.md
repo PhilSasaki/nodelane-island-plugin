@@ -26,7 +26,7 @@ Copy-Item .\sdk\examples\pomodoro.lua .\target\examples\
 
 ## 随手记
 
-宿主 0.4.15 起可[导入](../guide/publish.md#本地导入) `packages/notes-0.2.4.island`。用 Debug 或 `dev-tools` 宿主联调 `ui.text_editor` 时，复制入口和图标：
+宿主 0.4.15 起可[导入](../guide/publish.md#本地导入) `packages/notes-0.2.5.island`。用 Debug 或 `dev-tools` 宿主联调 `ui.text_editor` 时，复制入口和图标：
 
 ```powershell
 $dir = '.\target\dev\notes'

@@ -4,7 +4,7 @@
 
 ## 安装
 
-在 Island 插件商店搜索「FluxDown」，或[本地导入](../guide/publish.md#本地导入) `packages/fluxdown-1.0.3.island`。图标取自 FluxDown 0.6.14 的 Windows 客户端，随包提供，无需手动提取。
+在 Island 插件商店搜索「FluxDown」，或[本地导入](../guide/publish.md#本地导入) `packages/fluxdown-1.0.4.island`。图标取自 FluxDown 0.6.14 的 Windows 客户端，随包提供，无需手动提取。
 
 ## 源码调试与打包
 

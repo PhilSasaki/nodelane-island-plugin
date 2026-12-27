@@ -3,12 +3,12 @@
 @id          netease-mailmaster
 @name        网易邮箱大师
 @description 汇总网易邮箱大师的未读邮件，提醒新信并预览正文。可在客户端回复，或通过 IMAP 将单封邮件标为已读。
-@version     1.4.3
+@version     1.4.4
 @author      HelloByeAll
 @api         1
 @min_host    0.4.15
 @icon        netease-mailmaster.store/icon.png
-@tags        网易 邮箱大师 未读 邮件 MailMaster IMAP
+@tags        消息 网易 邮箱大师 未读 邮件 MailMaster IMAP
 ==/IslandPlugin==
 
 ==Settings==

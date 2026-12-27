@@ -3,11 +3,12 @@
 @id          nodeseek
 @name        NodeSeek
 @description 每日签到，查看鸡腿和等级，接收提及、回复、私信、系统通知，按板块和关键词监控新帖
-@version     0.2.4
+@version     0.2.5
 @author      NodeLane
 @api         1
 @min_host    0.4.15
 @icon        nodeseek.store/icon.png
+@tags        消息 资讯 NodeSeek 签到
 ==/IslandPlugin==
 
 ==Settings==

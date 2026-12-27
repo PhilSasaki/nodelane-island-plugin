@@ -3,12 +3,12 @@
 @id          fluxdown
 @name        FluxDown
 @description 按文件位置显示分段进度、速度和剩余时间，逐个暂停或继续。下载完成或失败时提醒。
-@version     1.0.3
+@version     1.0.4
 @author      HelloByeAll
 @api         1
 @min_host    0.4.15
 @icon        fluxdown.store/icon.png
-@tags        FluxDown 下载 进度 任务
+@tags        网络 FluxDown 下载 进度 任务
 ==/IslandPlugin==
 
 ==Settings==

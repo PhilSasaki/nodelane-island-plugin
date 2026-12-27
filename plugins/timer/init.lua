@@ -3,11 +3,12 @@
 @id          timer
 @name        计时器
 @description 常驻倒计时、预设切换、快捷加时与到期提醒
-@version     0.1.6
+@version     0.1.7
 @author      NodeLane
 @api         1
 @min_host    0.4.15
 @icon        timer.store/icon.png
+@tags        效率 生活 倒计时
 ==/IslandPlugin==
 
 ==Settings==

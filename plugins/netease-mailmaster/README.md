@@ -4,7 +4,7 @@
 
 ## 源码调试与打包
 
-在 Island 插件商店搜索「网易邮箱大师」安装，也可[本地导入](../../docs/guide/publish.md#本地导入) [1.4.3 签名包](../../packages/netease-mailmaster-1.4.3.island)。
+在 Island 插件商店搜索「网易邮箱大师」安装，也可[本地导入](../../docs/guide/publish.md#本地导入) [1.4.4 签名包](../../packages/netease-mailmaster-1.4.4.island)。
 
 从源码构建时，按[开发指南](../../docs/guide/index.md)设置 0.4.15 或更高版本的 `$island` 和 `$cli`。以下 PowerShell 命令从仓库根目录执行。构建此插件需要 .NET Framework 4.8 x64 及其 WPF 组件。
 
