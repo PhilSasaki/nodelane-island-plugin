@@ -50,7 +50,7 @@ Pop-Location
 
 - [`runtime`](qa/host/tests/runtime/)：设置更新、预览、交互、FFI、原生线程与随包模块。
 - [`preference_examples`](qa/host/tests/preference_examples.rs)：回放四个偏好示例的页面动作。
-- [`packages`](qa/host/tests/packages.rs)：校验示例 Header、发行配置与签名包一一对应、运行文件清单、Lua 和资源逐字节一致、初装、全部 Channel 预览和卸载。另用 GPU 检查常驻态透明度与玻璃取样。
+- [`packages`](qa/host/tests/packages.rs)：校验示例 Header、发行配置与签名包一一对应、运行文件清单、Lua 和资源逐字节一致、初装、全部 Channel 预览和卸载。另用 GPU 检查常驻态透明度、玻璃效果调节、前景保真和辅助功能回退。
 - `plugin_*`、`lib_*`、`stdlib_libs`：各插件与模块的正常行为、失败与恢复。
 
 模块内处理异常，联测覆盖相应的错误、超时和恢复路径。新增插件验证加载、交互和卸载。

@@ -3,18 +3,22 @@
 mod theme;
 
 use island_core::{
+    Stage,
     activity::Presentation,
+    geometry::{Point, Viewport},
+    layout::{Monospace, Paint},
     prefs::{Number, PreviewResponse, SelectStyle, SelectValue, SettingType},
+    stage::{Gesture, Input, StageEvent, preview},
     theme::{
         Theme,
         controls::{States, Surface},
         palette::{Appearance, Role, SurfaceId, Usage},
     },
-    view::{CanvasOp, Color, DecodedImage, Rect, View},
+    view::{CanvasOp, Color, Rect, SegmentedOption, View, ViewKind},
 };
-use island_script::discover;
+use island_script::{PluginRouter, discover};
 use island_win::preferences::{Apartment, PreviewRenderer};
-use std::{fs, sync::Arc};
+use std::{fs, sync::Arc, time::Duration};
 
 // 宿主在不透明底色上按 sRGB 字节叠加反馈层，每层合成后取整。
 fn overlay(track: Color, layer: Color) -> Color {
@@ -28,23 +32,27 @@ fn overlay(track: Color, layer: Color) -> Color {
     }
 }
 
+// GPU 返回预乘 BGRA，叠到纯白桌面时只补未覆盖的部分。
+fn on_desktop([b, g, r, a]: [u8; 4], white: bool) -> Color {
+    assert!(r.max(g).max(b) <= a);
+    let behind = if white { 255 - a } else { 0 };
+    Color {
+        r: r + behind,
+        g: g + behind,
+        b: b + behind,
+        ..Color::TEXT_PRIMARY
+    }
+}
+
 fn check_readability<const PX: usize>(
-    themes: &[Arc<Theme>],
+    theme: &Arc<Theme>,
     samples: &[(Color, f32)],
 ) -> windows::core::Result<()> {
-    let white = Arc::new(DecodedImage {
-        natural: (1, 1),
-        width: 1,
-        height: 1,
-        source_hash: 1,
-        opaque: true,
-        bgra: Box::new([255; 4]),
-    });
     let mut response = PreviewResponse {
         views: Default::default(),
         accent: None,
     };
-    // 2 倍缩放下每隔 16 个物理像素画一条，避免相邻笔画帮细线压暗玻璃。
+    // 用相同间距分别绘制宽、窄笔画，检查正文和两侧透出的玻璃。
     let bars: Vec<_> = samples
         .iter()
         .enumerate()
@@ -55,62 +63,54 @@ fn check_readability<const PX: usize>(
         })
         .collect();
     response.views.compact_leading = Some(View::canvas(bars.len() as f32 * 8., 18., bars));
-    let mut brightest = vec![0.; samples.len()];
-    for theme in themes {
-        for desktop in [Some(white.clone()), None] {
-            // 未开取样时宿主会丢弃桌面帧；仅取样模式的宽条需另测丢帧回退。
-            if desktop.is_none() && (PX == 1 || !theme.backdrop) {
-                continue;
-            }
-            let mut renderer = PreviewRenderer::with_theme(theme.clone(), desktop)?;
-            let frame = renderer.pixels(&response, Presentation::Compact, None, 2., f32::MAX)?;
-            let width = frame.width as usize;
-            let mut row =
-                &frame.bgra.as_chunks::<4>().0[frame.height as usize / 2 * width..][..width];
-            for (&(ink, _), peak) in samples.iter().zip(&mut brightest) {
-                let fg = [ink.b, ink.g, ink.r, 255];
-                // 按顺序匹配完整的纯色笔画，避免重复取同色样本或把抗锯齿边缘当玻璃。
-                let x = row
-                    .windows(PX + 2)
-                    .position(|p| p[0] != fg && p[1..=PX] == [fg; PX] && p[PX + 1] != fg)
-                    .unwrap_or_else(|| panic!("未找到 {PX}px 前景 {ink:?}"));
-                row = &row[x + PX + 1..];
-                // 半透明玻璃还会透出白色桌面，直接按黑底计算会高估对比度。
-                let [b, g, r, a] = row[0];
-                assert!(r.max(g).max(b) <= a);
-                let behind = 255 - a;
-                let bg = Color {
-                    r: r + behind,
-                    g: g + behind,
-                    b: b + behind,
-                    ..Color::TEXT_PRIMARY
-                };
-                *peak = bg.contrast_on_black().max(*peak);
-            }
+    let mut renderer = PreviewRenderer::with_theme(theme.clone(), None)?;
+    let frame = renderer.pixels(&response, Presentation::Compact, None, 2., f32::MAX)?;
+    let width = frame.width as usize;
+    let mut row = &frame.bgra.as_chunks::<4>().0[frame.height as usize / 2 * width..][..width];
+    // 默认玻璃检查最不利的黑白桌面；可选流体按设置页建议搭配同明暗的桌面。
+    let white = if theme.uniforms[1][1] > 0. {
+        theme.is_light()
+    } else {
+        !theme.is_light()
+    };
+    for &(ink, minimum) in samples {
+        theme::contrast(ink, theme.base(), 4.5);
+        let fg = [ink.b, ink.g, ink.r, 255];
+        let x = row
+            .windows(PX + 2)
+            .position(|p| p[0] != fg && p[1..=PX] == [fg; PX] && p[PX + 1] != fg)
+            .unwrap_or_else(|| panic!("未找到 {PX}px 前景 {ink:?}"));
+        for pixel in [row[x], row[x + PX + 1]] {
+            theme::contrast(ink, on_desktop(pixel, white), minimum);
         }
+        row = &row[x + PX + 1..];
     }
-    // 一次列出各色在玻璃和高对比实色底上的最差结果，避免首个失败掩盖其他状态。
-    let card = themes[0].base().contrast_on_black();
-    let mut failures = Vec::new();
-    for (&(ink, minimum), peak) in samples.iter().zip(brightest) {
-        let glass = ink.contrast_on_black() / peak;
-        let solid = ink.contrast_on_black() / card;
-        if glass < minimum || solid < 4.5 {
-            failures.push(format!(
-                "#{:02X}{:02X}{:02X} {PX}px 玻璃 {glass:.2}（须 ≥ {minimum}），高对比 {solid:.2}（须 ≥ 4.5）",
-                ink.r, ink.g, ink.b
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }
 
-fn check_palette(themes: &[Arc<Theme>]) -> windows::core::Result<()> {
-    let theme = &themes[0];
+fn color(part: &Option<Surface>) -> Color {
+    match part {
+        Some(Surface::Color(c)) => *c,
+        _ => panic!("控件应显式配置纯色：{part:?}"),
+    }
+}
+
+// 按下保留悬停层。两次反馈的绿通道差都应超过探针的 8 级阈值。
+fn check_feedback(states: &States, base: Color) -> [Color; 3] {
+    let hover = color(&states.hover);
+    let press = color(&states.pressed);
+    assert!((1..255).contains(&hover.a) && (1..255).contains(&press.a));
+    let hovered = overlay(base, hover);
+    let pressed = overlay(hovered, press);
+    assert!(hovered.g.abs_diff(base.g) > 8);
+    assert!(hovered.g.abs_diff(pressed.g) > 8);
+    [base, hovered, pressed]
+}
+
+fn check_palette(theme: &Arc<Theme>) -> windows::core::Result<()> {
     let mut samples = Vec::new();
     let primary = Color::semantic(Role::Primary).resolve(Some(theme), Usage::Text);
-    assert_eq!(primary, Color::TEXT_PRIMARY);
+    assert_eq!(primary.g < 32, theme.is_light());
     for role in [
         Role::Primary,
         Role::Secondary,
@@ -135,36 +135,20 @@ fn check_palette(themes: &[Arc<Theme>]) -> windows::core::Result<()> {
         assert!(ink.g > ink.b && ink.b > ink.r);
         samples.push((ink, minimum));
     }
-    // 徽标可采用深字浅底，按局部配对检查。
+    // 徽标按局部底色配对。
     let fill = Color::surface(SurfaceId::Destructive).themed(Some(theme));
     let label = Color::on_surface(SurfaceId::Destructive).themed(Some(theme));
     theme::contrast(label, fill, 4.5);
 
-    let color = |part: &Option<Surface>| match part {
-        Some(Surface::Color(c)) => *c,
-        _ => panic!("控件应显式配置纯色：{part:?}"),
-    };
-    // 按下保留悬停层。两次反馈的绿通道差都应超过探针的 8 级阈值。
-    let check_feedback = |states: &States, base| {
-        let hover = color(&states.hover);
-        let press = color(&states.pressed);
-        assert!((1..255).contains(&hover.a) && (1..255).contains(&press.a));
-        let hovered = overlay(base, hover);
-        let pressed = overlay(hovered, press);
-        assert!(hovered.g.saturating_sub(base.g) > 8);
-        assert!(hovered.g.saturating_sub(pressed.g) > 8);
-        [base, hovered, pressed]
-    };
-    // 无底按钮直接叠在蓝灰玻璃上；分段选项的反馈层随选中程度淡出。
-    check_feedback(&theme.controls.button.normal.states, Color::rgb(0x5a708f));
-    let segmented = &theme.controls.segmented;
-    let label = segmented.foreground.unwrap();
-    for bg in check_feedback(&segmented.states, color(&segmented.states.background)) {
-        assert!(label.contrast_on_black() / bg.contrast_on_black() >= 4.5);
+    let button = &theme.controls.button.normal;
+    let normal = overlay(theme.base(), color(&button.states.background));
+    for bg in check_feedback(&button.states, normal) {
+        theme::contrast(button.foreground.unwrap(), bg, 4.5);
     }
-    let selected = segmented.selected_foreground.unwrap();
-    assert!(selected.contrast_on_black() / color(&segmented.fill).contrast_on_black() >= 4.5);
-
+    // 选中按钮仍叠加悬停、按下两层，蓝字在三种状态下都应可读。
+    for bg in check_feedback(&button.states, color(&button.selected)) {
+        theme::contrast(button.selected_foreground.unwrap(), bg, 4.5);
+    }
     let toggle = &theme.controls.toggle;
     let off = color(&toggle.states.background);
     let on = color(&toggle.fill);
@@ -177,19 +161,19 @@ fn check_palette(themes: &[Arc<Theme>]) -> windows::core::Result<()> {
             theme::contrast(state, thumb, 4.5);
         }
     }
-    check_readability::<8>(themes, &samples)?;
-    check_readability::<1>(themes, &samples)
+    check_readability::<8>(theme, &samples)?;
+    check_readability::<1>(theme, &samples)
 }
 
 #[test]
-fn glass_defaults_to_no_wallpaper_or_desktop_sampling() {
+fn glass_defaults_to_clear_without_desktop_sampling() {
     let (root, _) = theme::install("liquid-glass");
     let [spec] = discover(&root.dir).unwrap().plugins.try_into().unwrap();
     assert_eq!(spec.id, "liquid-glass");
-    assert_eq!(spec.version, "0.4.0");
+    assert_eq!(spec.version, "0.5.1");
     assert_eq!(spec.min_host.as_deref(), Some("0.4.16"));
     for (key, choices) in [
-        ("mode", [("dark", "深色"), ("clear", "清透")]),
+        ("mode", [("clear", "清透"), ("dark", "深色")]),
         ("wallpaper", [("none", "无"), ("flow", "流体")]),
     ] {
         let SettingType::Select { options, style } = &spec.schema.get(key).unwrap().kind else {
@@ -205,42 +189,153 @@ fn glass_defaults_to_no_wallpaper_or_desktop_sampling() {
             assert_eq!(option.label, label);
         }
     }
-    assert_eq!(spec.settings["backdrop"].as_bool(), Some(false));
-    assert_eq!(
-        spec.schema.get("backdrop").unwrap().kind,
-        SettingType::Toggle
-    );
-    for key in ["transmission", "blur", "refraction", "highlight"] {
+    assert!(spec.schema.get("backdrop").is_none());
+    for (key, max) in [
+        ("transmission", 100),
+        ("blur", 100),
+        ("refraction", 200),
+        ("highlight", 200),
+        ("dispersion", 200),
+        ("shadow", 200),
+    ] {
         let SettingType::Slider(bounds) = &spec.schema.get(key).unwrap().kind else {
             panic!("{key} 须为滑块");
         };
         assert_eq!(
             (bounds.min, bounds.max),
-            (Number::Integer(0), Number::Integer(100)),
+            (Number::Integer(0), Number::Integer(max)),
             "{key}"
         );
     }
 }
 
+fn check_idle(theme: &Arc<Theme>) {
+    assert!(!theme.backdrop && !theme.animated && !theme.pointer && !theme.ignore_reduced_motion);
+    assert!(theme.shader.is_some() && theme.passes.is_empty() && theme.textures.is_empty());
+    // 静态预览会冻结时钟；用桌面舞台验证鼠标在岛内外移动都不会一直请求新帧。
+    let area = Rect::new(0., 0., 1280., 720.);
+    let mut stage = Stage::new(
+        Viewport {
+            monitor: area,
+            work: area,
+        },
+        false,
+        Monospace,
+    );
+    let mut now = Duration::ZERO;
+    stage.handle(Input::Theme(Some(theme.clone())), now);
+    let dt = Duration::from_secs_f32(1. / 60.);
+    for y in [None, Some(500.), Some(20.)] {
+        for i in 0..720 {
+            now += dt;
+            if let Some(y) = y {
+                stage.sample_pointer(Some(Point::new(640. + (i % 6) as f32, y)), now);
+            }
+            let draw = stage.advance(dt.as_secs_f32(), now);
+            if i >= 120 {
+                assert!(!draw && stage.is_settled());
+            }
+        }
+        assert!(!stage.frame().blobs.is_empty());
+    }
+}
+
+fn check_selection(theme: &Arc<Theme>, transparent: Arc<Theme>) -> windows::core::Result<()> {
+    let mut response = PreviewResponse {
+        views: Default::default(),
+        accent: None,
+    };
+    response.views.expanded.bottom = Some(
+        View::new(ViewKind::Segmented {
+            value: "收藏".into(),
+            options: ["收藏", "下载"]
+                .map(|s| SegmentedOption {
+                    key: s.into(),
+                    label: s.into(),
+                    disabled: false,
+                })
+                .into(),
+            color: None,
+            generation: 1,
+        })
+        .key("tabs")
+        .frame(Some(160.), Some(36.)),
+    );
+    let mode = Presentation::Expanded;
+    let mut renderer = PreviewRenderer::with_theme(theme.clone(), None)?;
+    let frame = renderer.pixels(&response, mode, None, 2., f32::MAX)?;
+    let pixels = frame.bgra.as_chunks::<4>().0;
+    let style = &theme.controls.segmented;
+    assert!(matches!(style.fill, Some(Surface::Canvas(_))));
+    let selected = style.selected_foreground.unwrap();
+    assert!(selected.b > selected.g && selected.g > selected.r);
+    // 在最左笔画外侧避开抗锯齿，逐行检查镜片和底托。选中后宿主会淡出反馈层。
+    for ink in [selected, style.foreground.unwrap()] {
+        let fg = [ink.b, ink.g, ink.r, 255];
+        let rows = pixels.chunks_exact(frame.width as usize);
+        let left = rows
+            .clone()
+            .filter_map(|row| row.iter().position(|&p| p == fg))
+            .min()
+            .expect("未绘制分段标签");
+        for row in rows.filter(|row| row.contains(&fg)) {
+            let bg = on_desktop(row[left - 6], !theme.is_light());
+            if ink == selected {
+                theme::contrast(ink, bg, 4.5);
+            } else {
+                for state in check_feedback(&style.states, bg) {
+                    theme::contrast(ink, state, 4.5);
+                }
+            }
+        }
+    }
+
+    // 按下未选中的选项后调到全透，松手时原选项仍须响应一次。
+    let mut stage =
+        preview::settled_with_theme(&response, mode, None, Monospace, Some(theme.clone())).unwrap();
+    let mut point = None;
+    stage.draw_commands(|c| {
+        if c.interactive && matches!(c.paint, Paint::Choice(choice) if !choice.selected) {
+            point = Some(c.rect.midpoint());
+        }
+    });
+    let p = point.expect("未找到可点击的分段选项");
+    let now = Duration::from_secs(1);
+    stage.handle(Input::Down(p, Gesture::Left), now);
+    stage.handle(Input::Theme(Some(transparent)), now);
+    stage.handle(Input::Up(p), now);
+    assert_eq!(
+        stage
+            .drain_events()
+            .filter(|e| matches!(e, StageEvent::Click { .. }))
+            .count(),
+        1
+    );
+    Ok(())
+}
+
 #[test]
-fn glass_changes_only_the_background_and_withdraws_on_unload() -> windows::core::Result<()> {
+fn glass_reuses_the_shader_stops_redrawing_and_withdraws_on_unload() -> windows::core::Result<()> {
     let (root, file) = theme::install("liquid-glass");
-    let (host, next) = theme::start(&root);
+    // 从旧版本升级，即使持久化了已删除的开关也不能再采集桌面。
+    fs::write(
+        root.dir.join("config.toml"),
+        "[plugins.liquid-glass.settings]\nbackdrop=true",
+    )
+    .unwrap();
+    let router = PluginRouter::default();
+    let (host, next) = theme::start_with_router(&root, router.clone());
     let initial = next().unwrap();
-    assert!(initial.shader.is_some() && initial.pointer);
-    assert!(initial.palette.is_some() && initial.appearance == Appearance::Dark);
+    assert_eq!(initial.appearance, Appearance::Light);
     assert_eq!(initial.layout.capsule.slot_max_width, 200.);
     assert_eq!(initial.base().a, 255);
-    let config = root.dir.join("config.toml");
     let set = |settings: &str| {
-        fs::write(
-            &config,
-            format!("[plugins.liquid-glass.settings]\n{settings}"),
-        )
-        .unwrap();
+        router
+            .update_live_settings("liquid-glass", &settings.parse().unwrap(), &[])
+            .unwrap();
         next().unwrap()
     };
-    // 两档和四个滑块都应复用程序、色板与控件。
+    // 只有切换明暗外观才需要同时更换色板和控件。
     let updated = |prev: &Theme, theme: &Theme| {
         assert!(prev.same_program(theme));
         assert!(Arc::ptr_eq(
@@ -248,66 +343,41 @@ fn glass_changes_only_the_background_and_withdraws_on_unload() -> windows::core:
             theme.palette.as_ref().unwrap()
         ));
         assert!(Arc::ptr_eq(&prev.controls, &theme.controls));
-        assert_eq!(prev.backdrop, theme.backdrop);
-        assert_eq!(prev.animated, theme.animated);
+        assert!(!theme.backdrop && !theme.animated && !theme.pointer);
     };
-    // 三种底图都检查两档外观在默认和最大透光量下的正文对比度。
-    let mut themes = Vec::new();
-    for (settings, backdrop, animated) in [
-        ("", false, false),
-        ("backdrop=true", true, false),
-        ("backdrop=true\nwallpaper='flow'", false, true),
-    ] {
-        let dark = if settings.is_empty() {
-            initial.clone()
-        } else {
-            set(settings)
-        };
-        assert_eq!((dark.backdrop, dark.animated), (backdrop, animated));
-        assert!(!dark.ignore_reduced_motion);
-        let clear = set(&format!("{settings}\nmode='clear'"));
-        updated(&dark, &clear);
-        let flow = f32::from(animated);
-        for (mode, flag, normal) in [("dark", 0., dark), ("clear", 1., clear)] {
-            assert_eq!(
-                &*normal.uniforms,
-                &[[0.75, flag, 0.50, 0.60], [0.65, flow, 0., 0.]]
-            );
-            let full = set(&format!(
-                "{settings}\nmode='{mode}'\ntransmission=100\nblur=100\nrefraction=100\nhighlight=100"
-            ));
-            updated(&normal, &full);
-            assert_eq!(&*full.uniforms, &[[1., flag, 1., 1.], [1., flow, 0., 0.]]);
-            themes.extend([normal, full]);
-        }
-    }
-    // 流体只暂停取样，切回「无」应恢复原开关。
-    let restored = set("wallpaper='none'\nbackdrop=true");
-    assert!(restored.backdrop && !restored.animated);
-    assert_eq!(restored.uniforms, initial.uniforms);
-    let minimum = "transmission=0\nblur=0\nrefraction=0\nhighlight=0";
-    let zero = set(&format!("{minimum}\nbackdrop=true"));
-    updated(&restored, &zero);
-    assert_eq!(&*zero.uniforms, &[[0.; 4]; 2]);
-
-    let off = set(&format!("{minimum}\nbackdrop=false"));
-    assert!(!off.backdrop && !zero.same_program(&off));
-    assert_eq!(off.uniforms, zero.uniforms);
-    let custom = "mode='clear'\ntransmission=23\nblur=37\nrefraction=71\nhighlight=89";
-    let edited = set(&format!("{custom}\nbackdrop=false"));
-    updated(&off, &edited);
     assert_eq!(
-        &*edited.uniforms,
-        &[[0.23, 1., 0.37, 0.71], [0.89, 0., 0., 0.]]
+        &*initial.uniforms,
+        &[[0.30, 0.10, 0.70, 0.90], [0.55, 0., 0.75, 0.]]
     );
-    // 取样本来就关闭时，仍须切换动画状态，并能在流体运行时卸载。
-    let flow = set(&format!("{custom}\nwallpaper='flow'"));
-    assert!(!flow.backdrop && flow.animated && !edited.same_program(&flow));
-    assert_eq!(flow.uniforms[0], edited.uniforms[0]);
-    assert_eq!(flow.uniforms[1], [0.89, 1., 0., 0.]);
+    let zero = set("transmission=0\nblur=0\nrefraction=0\nhighlight=0\nshadow=0\ndispersion=0");
+    updated(&initial, &zero);
+    assert_eq!(&*zero.uniforms, &[[0.; 4]; 2]);
+    let full = set(
+        "transmission=100\nblur=100\nrefraction=200\nhighlight=200\nshadow=200\ndispersion=200",
+    );
+    updated(&zero, &full);
+    assert_eq!(&*full.uniforms, &[[1., 1., 2., 2.], [2., 0., 2., 0.]]);
+    let flow = set("wallpaper='flow'");
+    updated(&initial, &flow);
+    assert_eq!(flow.uniforms[0], initial.uniforms[0]);
+    assert_eq!(flow.uniforms[1], [0.55, 1., 0.75, 0.]);
+    let dark = set("mode='dark'");
+    assert_eq!(dark.appearance, Appearance::Dark);
+    assert_eq!(dark.uniforms, initial.uniforms);
+    let dark_clear = set("mode='dark'\ntransmission=100");
+    updated(&dark, &dark_clear);
+    let dark_flow = set("mode='dark'\nwallpaper='flow'");
+    updated(&dark, &dark_flow);
+    assert_eq!(dark_flow.uniforms, flow.uniforms);
     fs::remove_file(file).unwrap();
     assert!(next().is_none());
     host.shutdown().unwrap();
     let _apartment = Apartment::init()?;
-    check_palette(&themes)
+    check_selection(&initial, full)?;
+    check_selection(&dark, dark_clear)?;
+    for theme in [&initial, &flow, &dark, &dark_flow] {
+        check_idle(theme);
+        check_palette(theme)?;
+    }
+    Ok(())
 }
