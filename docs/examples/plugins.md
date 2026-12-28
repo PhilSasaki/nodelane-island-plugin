@@ -30,7 +30,7 @@
 | [`quick-shortcuts`](../modules/shortcuts.md) | `island/shortcuts.dll` | 在「快捷打开」设置中添加网址、文件、文件夹、快捷方式或程序，展开后按分组翻页，点击图标打开。可自定义图标和每行列数 |
 | [`quota`](quota.md) | `island/json.dll`、`island/quota.dll`、`quota.store/logos/` | 显示 Codex、Claude Code、Antigravity、TRAE CN、DeepSeek Harness 和 WorkBuddy 等订阅与余额。支持自定义剩余额度阈值与颜色、Magpie 缓存、套餐直连和按账号控制同步 |
 | [`rss`](../modules/rss.md) | `island/rss.dll` | 粘贴 RSS、Atom 地址或网站首页添加订阅，按来源和关键词提醒。点标题读摘要，也可从列表或提醒直接打开原文 |
-| [`stocks`](stocks.md) | `island/json.dll` | 搜索添加 A 股、港股、美股、全球指数与国内外期货。收起自动轮播自选，展开默认每行一只，可切换为两列或三列。午休、收盘保留当日涨跌。支持双源回退、交互分时、盘口深度、到价与涨跌幅提醒、今日静音和低调模式 |
+| [`stocks`](stocks.md) | `island/json.dll` | 搜索添加 A 股、港股、美股、基金、全球指数与国内外期货。查看基金净值、盘中估值与货币基金收益。收起自动轮播自选，展开默认每行一只，可切换为两列或三列。午休、收盘保留当日涨跌。支持双源回退、交互分时、盘口深度、到价与涨跌幅提醒、今日静音和低调模式 |
 | `timer` | 无 | 用 FFI 计时。到期时横幅提醒 30 秒，岛上保留「计时结束」，直到点「知道了」复位或点「再来一次」按原预设重新计时。「倒计时」渠道默认为「始终」；设为「按需」后，计时中和到期待处理时自动显示，暂停或复位后恢复按需唤出 |
 | [`translate`](translate.md) | `island/clipboard.dll`、`island/json.dll`、`island/selection.dll`、`island/utf8.dll`、`translate.store/NOTICE.txt` | 拖选或双击文字后点「译」，可选模拟复制兼容取词。Google 和微软翻译免密钥，也支持 DeepL 官方 API，长译文可滚动阅读并复制全文 |
 | [`weather`](weather.md) | `island/json.dll`、`island/location.dll` | 电脑定位或按区县、乡镇搜索选城；默认和风天气（StoneLeaves 匿名接口），可切换小米天气（中国大陆）或 Open-Meteo，所选源获取失败时自动切换其他源，查看实况、逐时和未来六天预报，背景随昼夜和天气变化 |

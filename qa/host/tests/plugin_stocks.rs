@@ -188,13 +188,14 @@ return { request_async = function(opts, done)
         return register("minutes", done)
     end
     local cn_min = opts.url:match("^https://cn%.finance%.sina%.com%.cn/minline/getMinlineData%?symbol=([%w]+)&version=7%.11%.0$")
+    local fund_min = opts.url:match("^https://app%.xincai%.com/fund/api/openapi%.php/XinCaiFundService%.getFundYuCeNav%?symbol=(%d+)&___qn=3$")
     local hk_min = opts.url:match("^https://stock%.finance%.sina%.com%.cn/hkstock/api/openapi%.php/HK_StockService%.getHKMinline%?symbol=([%w]+)$")
     local gi_min = opts.url:match("^https://gi%.finance%.sina%.com%.cn/hq/min/%?symbol=([A-Z0-9]+)$")
     local us_min, us_scale = opts.url:match("^https://stock%.finance%.sina%.com%.cn/usstock/api/json_v2%.php/US_MinKService%.getMinK%?symbol=([%w.]+)&type=([15])$")
     if us_min then assert(us_scale == ((us_min == ".inx" or us_min == ".dji") and "5" or "1")) end
     local nf_min = opts.url:match("^https://stock2%.finance%.sina%.com%.cn/futures/api/json%.php/InnerFuturesNewService%.getMinLine%?symbol=([A-Z0-9]+)$")
     local hf_min = opts.url:match("^https://stock2%.finance%.sina%.com%.cn/futures/api/json%.php/GlobalFuturesService%.getGlobalFuturesMinLine%?symbol=([A-Z0-9]+)&type=1d$")
-    local fcode = cn_min or hk_min or gi_min or us_min or nf_min or hf_min
+    local fcode = cn_min or fund_min or hk_min or gi_min or us_min or nf_min or hf_min
     assert(fcode and opts.headers and opts.headers.Referer == "https://finance.sina.com.cn", opts.url)
     urls[#urls + 1] = fcode
     return register("minutes", done)
@@ -1162,6 +1163,179 @@ fn search_merges_sources_keeps_same_name_listings_and_cancels_on_close() {
     drop(s);
     step(&host, "idle");
     assert!(writes.try_recv().is_err());
+    assert_eq!(host.unload("stocks"), UnloadResult::Exited);
+}
+
+#[test]
+fn fund_search_keeps_stock_and_nav_separate_and_saves_four_decimal_alerts() {
+    let f = fixture(
+        "[plugins.stocks.settings]\nprovider='tencent'\nwatchlist=[{id='bank',code='000001'}]",
+    );
+    let (mut host, writes) = f.start_with_drafts();
+    step(&host, "quotes 10.10 4.000");
+    let s = host.router().open_preferences("stocks").unwrap().unwrap();
+    search(&s, &page(&s), "000001.OF");
+    step(&host, "expect_search 000001");
+    step(&host, "timeout catalog");
+    step(
+        &host,
+        r#"suggest var suggestvalue="sz000001,11,000001,sz000001,Bank,,,99;of000001,201,000001,of000001,ChinaAMC A,,,99;of000001,21,000001,of000001,ChinaAMC A,,,99";"#,
+    );
+    step(
+        &host,
+        r#"smartbox v_hint="sz~000001~Bank~PAYH~GP-A^jj~000001~ChinaAMC~HXCZ~KJ^jj~000198~余额宝~YEB~KJ-HB";"#,
+    );
+    step(
+        &host,
+        r#"east {"QuotationCodeTable":{"Data":[{"QuoteID":"150.000001","Name":"华夏成长","Classify":"OTCFUND"},{"QuoteID":"150.005827","Name":"易方达蓝筹精选混合A","Classify":"OTCFUND"}]}}"#,
+    );
+    let p = page(&s);
+    // 指定 .OF 时，基金排在同号股票前，两种写法复用同一组结果。
+    assert!(matches!(search_card(&p)[2].content(),
+        PrefsNode::Row { description: Some(d), .. } if d.starts_with("OF000001")));
+    let p = search(&s, &p, "OF000001");
+    assert!(candidate(&p, "SZ000001", "Bank", "深市").disabled);
+    candidate(&p, "OF000198", "余额宝", "基金");
+    candidate(&p, "OF005827", "易方达", "基金");
+    let add = candidate(&p, "OF000001", "ChinaAMC A", "基金");
+    assert!(s.action(add.on_click.clone(), None));
+    step(&host, "no_time");
+    step(&host, "expect_sina f_000001,fu_000001");
+    step(
+        &host,
+        r#"sina var hq_str_f_000001="ChinaAMC A,0.962,3.535,0.989,2026-12-16,23.8905";var hq_str_fu_000001="ChinaAMC,10:00:00,0.9634,0.9620,3.5350,0.0831,0.1455,2026-12-17,0.9633,0.1305";"#,
+    );
+    let saved = writes.try_recv().unwrap().settings;
+    assert_eq!(saved["watchlist"][1]["code"].as_str(), Some("of000001"));
+    assert_eq!(saved["watchlist"][1]["name"].as_str(), Some("ChinaAMC A"));
+    let p = page(&s);
+    assert!(candidate(&p, "OF000001", "ChinaAMC A", "基金").disabled);
+    assert!(s.action(collection(&p).0[1].on_edit.clone().unwrap(), None));
+    let v = change(
+        &s,
+        rows(&page(&s)),
+        "价格涨至",
+        SettingValue::String("0.9645".into()),
+    );
+    press(&s, &v, "保存");
+    let _ = page(&s);
+    let edited = writes.try_recv().unwrap().settings;
+    assert_eq!(edited["watchlist"][1]["upper"].as_str(), Some("0.9645"));
+    drop(s);
+    activity::change(&mut host, edited);
+    step(&host, "expect sz000001");
+    step(&host, "expect_sina f_000001,fu_000001");
+    assert_eq!(host.unload("stocks"), UnloadResult::Exited);
+}
+
+#[test]
+fn fund_estimate_chart_alert_and_disclosed_nav_share_one_watchlist_item() {
+    let f = fixture(
+        "[plugins.stocks.settings]\nwatchlist=[{id='a',code='005827.OF',upper='1.3825'},{id='b',code='of005827'}]",
+    );
+    let mut host = f.start();
+    step(&host, "expect_sina f_005827,fu_005827");
+    let nav = r#"var hq_str_f_005827="Blue A,1.3742,1.4876,1.3773,2026-12-16,129.913";"#;
+    let est = r#"var hq_str_fu_005827="Blue,10:00:00,1.3725,1.3742,1.4876,0.0656,-0.1255,2026-12-17,1.3722,-0.1426";"#;
+    let q = step(&host, &format!("sina {nav}{est}")).unwrap();
+    assert!(q.active);
+    let compact = layout::compact(&q.views, 1280., CompactKind::Single, None, &Monospace);
+    assert!(has(&compact, "估值") && has(&compact, "1.3725") && has(&compact, "-0.13%"));
+    present(&host, Some(Presentation::Expanded));
+    let ov = view_after(&host, "no_min");
+    assert!(has(&ov, "OF005827") && has(&ov, "估值") && has(&ov, "基准 1.3742"));
+    click(&host, &ov, "查看Blue A");
+    step(&host, "expect 005827");
+    let v = view_after(
+        &host,
+        r#"minutes {"result":{"status":{"code":0},"data":{"yes":"1.3742","detail":"09:31,1.3730,10:00,1.3725"}}}"#,
+    );
+    assert_eq!(chart_paths(&v), 2);
+    assert!(has(&v, "累计") && has(&v, "1.4876") && has(&v, "12/16") && !has(&v, "昨结"));
+    hover_chart(&host, &v, Some((0., 0.5)));
+    let v = view_after(&host, "no_min");
+    assert!(has(&v, "估值 09:31") && has(&v, "1.3730"));
+    step(&host, "tick 1797472980");
+    let newer = est
+        .replace("10:00", "10:03")
+        .replace("1.3725", "1.3825")
+        .replace("-0.1255", "0.6040");
+    send_bytes(&host, "sina_alert", format!("{nav}{newer}").as_bytes());
+    let a = banner(&next_alert(&host));
+    assert!(has(&a, "估值") && has(&a, "涨至 1.3825"));
+    // 盘后同日净值披露，仍在返回的盘中估值和在途曲线不能盖过净值。
+    step(&host, "tick 1797508800");
+    step(&host, "expect_sina f_005827,fu_005827");
+    let published = r#"var hq_str_f_005827="Blue A,1.390,1.5034,1.3742,2026-12-17,129.913";"#;
+    let q = step(&host, &format!("sina {published}{newer}")).unwrap();
+    let v = expanded(&q);
+    assert!(!q.active && has(&v, "单位净值") && has(&v, "1.3900") && has(&v, "+1.15%"));
+    assert!(has(&v, "1.5034") && !has(&v, "1.3725") && !has(&v, "盘口"));
+    step(&host, "no_min");
+    step(&host, "delay 3600");
+    assert_eq!(host.unload("stocks"), UnloadResult::Exited);
+}
+
+#[test]
+fn fund_estimates_follow_the_minute_clock_in_a_mixed_batch() {
+    let f = fixture(
+        "[plugins.stocks.settings]\nwatchlist=[{id='listed',code='161725'},{id='nav',code='OF161725'},{id='cash',code='OF000198'}]",
+    );
+    let mut host = f.start();
+    step(
+        &host,
+        "expect_sina sz161725,f_161725,fu_161725,f_000198,fu_000198",
+    );
+    let listed = r#"var hq_str_sz161725="LOF,0.614,0.616,0.614,0.624,0.608,0.613,0.614,36356628,22306128,93300,0.613,95600,0.612,21100,0.611,664600,0.610,123300,0.609,555100,0.614,285456,0.615,414200,0.616,58100,0.617,283800,0.618,2026-12-17,10:00:00,00";"#;
+    let nav = r#"var hq_str_f_161725="Fund A,0.6189,2.335,0.6165,2026-12-16,394.159";var hq_str_fu_161725="Fund A,10:00:00,0.6153,0.6189,2.3350,0,-0.5822,2026-12-17,,";"#;
+    let cash =
+        r#"var hq_str_f_000198="Cash,0.1999,0.743,,2026-12-16,6451.36";var hq_str_fu_000198="";"#;
+    let v = view_after(&host, &format!("sina {listed}{nav}{cash}"));
+    assert!(has(&v, "2 盘中") && has(&v, "SZ161725") && has(&v, "OF161725"));
+    step(&host, "delay 15");
+    step(&host, "tick");
+    step(&host, "expect_sina sz161725");
+    step(&host, &format!("sina {listed}"));
+    step(&host, "tick 1797472860");
+    step(&host, "expect_sina sz161725,f_161725,fu_161725");
+    step(&host, &format!("sina {listed}{nav}"));
+    present(&host, Some(Presentation::Expanded));
+    click(&host, &view_after(&host, "no_min"), "查看Fund A");
+    step(&host, "expect 161725");
+    // 部分基金有快照估值，分时接口返回空数组。
+    let v = view_after(
+        &host,
+        r#"minutes {"result":{"status":{"code":0},"data":[]}}"#,
+    );
+    assert!(has(&v, "暂无分时") && has(&v, "0.6153") && has(&v, "2.3350"));
+    assert_eq!(host.unload("stocks"), UnloadResult::Exited);
+}
+
+#[test]
+fn daily_nav_and_money_fund_yield_are_not_intraday_prices() {
+    let f = fixture(
+        "[plugins.stocks.settings]\nwatchlist=[{id='cash',code='OF000198',upper='0.2'},{id='bond',code='of000286'}]",
+    );
+    let mut host = f.start();
+    step(&host, "expect_sina f_000198,fu_000198,f_000286,fu_000286");
+    let q = step(
+        &host,
+        r#"sina var hq_str_f_000198="Cash,0.1999,0.743,,2026-12-16,6451.36";var hq_str_fu_000198="";
+        var hq_str_f_000286="Bond,1.0504,1.5799,1.0513,2026-12-16,12.1408";var hq_str_fu_000286="";"#,
+    )
+    .unwrap();
+    assert!(!q.active);
+    present(&host, Some(Presentation::Expanded));
+    let ov = view_after(&host, "no_min");
+    assert!(has(&ov, "万份收益") && has(&ov, "0.1999") && has(&ov, "0.743%") && !has(&ov, "提醒"));
+    assert!(has(&ov, "1.0504") && has(&ov, "12/16") && !has(&ov, "盘中") && !has(&ov, "跌 1"));
+    click(&host, &ov, "查看Cash");
+    let v = view_after(&host, "no_min");
+    assert!(has(&v, "七日年化") && has(&v, "0.743%") && !has(&v, "盯盘"));
+    click(&host, &v, "下一只自选");
+    let v = view_after(&host, "no_min");
+    assert!(has(&v, "单位净值") && has(&v, "累计净值") && has(&v, "1.5799") && has(&v, "-0.09%"));
+    assert!(!has(&v, "均价") && !has(&v, "暂无分时"));
     assert_eq!(host.unload("stocks"), UnloadResult::Exited);
 }
 

@@ -2,13 +2,13 @@
 ==IslandPlugin==
 @id          stocks
 @name        股票与期货
-@description 轮播自选股票、指数与期货，展开查看当日涨跌、分时走势和盘口深度，设置到价和涨跌幅提醒
-@version     0.6.3
+@description 轮播自选股票、基金、指数与期货，查看基金净值与盘中估值、分时走势和盘口深度，设置到价和涨跌幅提醒
+@version     0.7.0
 @author      NodeLane
 @api         1
 @min_host    0.4.16
 @icon        stocks.store/icon.png
-@tags        财经 A股 港股 美股 期货 盯盘 自选 行情
+@tags        财经 A股 港股 美股 基金 期货 盯盘 自选 行情
 ==/IslandPlugin==
 
 ==Settings==
@@ -24,7 +24,7 @@ default = [
 [provider]
 type = "select"
 label = "股票数据源"
-description = "所选源请求失败时自动切换备用源；全球指数和期货固定使用新浪行情。"
+description = "所选源请求失败时自动切换备用源；基金净值与估值、全球指数和期货固定使用新浪行情。"
 default = "sina"
 options = [
     { value = "sina", label = "新浪行情" },
@@ -34,7 +34,7 @@ options = [
 [interval]
 type = "select"
 label = "盘中刷新间隔"
-description = "仅查询正在开市的市场；休市不轮询，节假日或连续无新报价时自动降为 60 秒。展开时分时图仍按每分钟更新。"
+description = "股票和期货休市不轮询，节假日或连续无新报价时自动降为 60 秒。基金估值和展开的分时图每分钟更新，盘外基金净值每小时查询。"
 default = 15
 options = [
     { value = 2, label = "2 秒" },
@@ -151,6 +151,7 @@ end
 -- 交易所时段（当地分钟）。夜盘跨零点时段在分时归一化中用 +1440 表示次日凌晨。
 local cn = { kind = "stock", quick = 3, segs = {{570, 690}, {780, 900}},
     axis = {"09:30", "11:30 / 13:00", "15:00"}, stamp = "^(%d%d%d%d)(%d%d)(%d%d)(%d%d)(%d%d)(%d%d)$" }
+local fund = { kind = "fund", quick = 3, segs = cn.segs, axis = cn.axis }
 local hk = { kind = "stock", quick = 3, segs = {{570, 720}, {780, 960}}, extra = 10,
     axis = {"09:30", "12:00 / 13:00", "16:00"}, stamp = "^(%d%d%d%d)/(%d%d)/(%d%d) (%d%d):(%d%d):(%d%d)$" }
 local us = { kind = "stock", quick = 3, segs = {{570, 960}},
@@ -228,14 +229,14 @@ local hf_alias = {
 local function symbol(value)
     if type(value) ~= "string" or #value > 32 then return end
     local raw = value:match("^%s*(.-)%s*$")
-    local prefix, code = raw:lower():match("^(%a*)(%d%d%d%d%d%d)$")
+    local prefix, code = raw:lower():gsub("^(%d+)%.of$", "of%1"):match("^(%a*)(%d%d%d%d%d%d)$")
     if code then
         if prefix == "" then
             if code:match("^[56]") then prefix = "sh"
             elseif code:match("^[48]") or code:match("^92") then prefix = "bj"
             elseif code:match("^[013]") then prefix = "sz" end
         end
-        if prefix == "sh" or prefix == "sz" or prefix == "bj" then return prefix .. code end
+        if prefix == "sh" or prefix == "sz" or prefix == "bj" or prefix == "of" then return prefix .. code end
         return
     end
     local s = raw:upper()
@@ -313,6 +314,7 @@ local function meta_for(code, info)
         return market, code, nil, def
     end
     local prefix = code:sub(1, 2)
+    if prefix == "of" then return fund, "f_" .. code:sub(3) end
     local market = prefix == "hk" and hk or prefix == "us" and us or cn
     -- 腾讯港美股批量报价用 r_ 前缀；新浪实时港股用 rt_hk，美股用小写 gb_ 且类别股点号转 $。
     local qt_key = market == cn and code or "r_" .. code
@@ -326,14 +328,15 @@ local function meta_for(code, info)
     return market, sina_key, qt_key
 end
 
-local function limit(value, max)
+local function limit(value, max, four_digits)
     if type(value) ~= "string" or #value > 10 or not value:match("^%d+%.?%d*$") then return end
     local n = tonumber(value)
-    if n and n > 0 and n <= max and not value:find("%.%d%d%d%d") then return n end
+    if n and n > 0 and n <= max and not value:find(four_digits and "%.%d%d%d%d%d" or "%.%d%d%d%d") then return n end
 end
 
-local function rules(v)
-    return limit(v.upper, 999999), limit(v.lower, 999999), limit(v.swing, 100)
+local function rules(v, code)
+    local nav = code:sub(1, 2) == "of"
+    return limit(v.upper, 999999, nav), limit(v.lower, 999999, nav), limit(v.swing, 100)
 end
 
 local function saved_name(v)
@@ -349,9 +352,10 @@ local function validate(v)
         elseif symbol(other.code) == code then return { code = "已在自选中" } end
     end
     if not saved and #island.settings.watchlist >= 24 then return "最多添加 24 只自选" end
-    local upper, lower, swing = rules(v)
-    if v.upper ~= "" and not upper then return { upper = "请输入正数，最多三位小数" } end
-    if v.lower ~= "" and not lower then return { lower = "请输入正数，最多三位小数" } end
+    local upper, lower, swing = rules(v, code)
+    local message = code:sub(1, 2) == "of" and "请输入正数，最多四位小数" or "请输入正数，最多三位小数"
+    if v.upper ~= "" and not upper then return { upper = message } end
+    if v.lower ~= "" and not lower then return { lower = message } end
     if lower and upper and lower >= upper then return { lower = "下限必须低于上限" } end
     if v.swing ~= "" and (not swing or v.swing:find("%.%d%d%d")) then
         return { swing = "请输入大于 0 且不超过 100 的百分数，最多两位小数" }
@@ -364,7 +368,7 @@ local watchlist = f.entities {
     item = function(v)
         local code, labels = symbol(v.code), {}
         if not code then return { title = "请检查代码" } end
-        local name, upper, lower, swing = saved_name(v), rules(v)
+        local name, upper, lower, swing = saved_name(v), rules(v, code)
         for _, row in ipairs(rows) do
             if row.code == code and row.q then name = row.q.name end
         end
@@ -375,7 +379,7 @@ local watchlist = f.entities {
         return { title = name, subtitle = #labels > 0 and table.concat(labels, "   ") or "仅看行情" }
     end,
     editor = f.form { title = "自选与提醒", validate = validate, fields = {
-        f.text("code", "证券代码", { required = true, placeholder = "如 600519、00700、AAPL、AU0、IF2701、GC.F",
+        f.text("code", "证券代码", { required = true, placeholder = "如 600519、OF005827、00700、AAPL、AU0、GC.F",
             disabled_when = saved_name }),
         f.text("upper", "价格涨至", { placeholder = "按报价币种，留空不提醒" }),
         f.text("lower", "价格跌至", { placeholder = "按报价币种，留空不提醒" }),
@@ -393,12 +397,14 @@ island.preferences { mount = function(ctx)
             "discreet", "provider", "interval" } },
         island.prefs.row { title = "在线搜索",
             description = "搜索词会发给新浪、腾讯和东方财富，结果合并官网补充目录。添加时验证行情和交易时段，添加后可在「自选与提醒」中编辑提醒。" },
-        island.prefs.row { title = "股票、指数与国内外期货可混排，最多 24 只",
-            description = "A 股如 600519（上证指数 sh000001），港股如 00700，美股如 AAPL。日本指数填 N225、TOPIX。国内期货主连填 0、合约填 4 位年月（如 AU0、FG2705、IF2701）；外盘期货加 .F（如 GC.F、CL.F、A50.F），纳指 100 期货也可直接填 NQ。" },
+        island.prefs.row { title = "股票、基金、指数与国内外期货可混排，最多 24 只",
+            description = "基金净值加 OF 前缀，如 OF005827。A 股如 600519（上证指数 sh000001），港股如 00700，美股如 AAPL。日本指数填 N225、TOPIX。国内期货主连填 0、合约填 4 位年月（如 AU0、FG2705、IF2701）；外盘期货加 .F（如 GC.F、CL.F、A50.F），纳指 100 期货也可直接填 NQ。" },
         island.prefs.row { title = "按各市场交易节轮询，期货按昨结计涨跌幅",
-            description = "沪深京、港美股支持新浪与腾讯双源自动回退，全球指数和期货查新浪行情。首次报价不提醒，每个条件每个方向每交易节最多一次。无条件时点铃铛可按品种档位临时盯盘（国债 ±0.5%、股指与贵金属及外盘 ±2%、其余 ±3%）。" },
+            description = "沪深京、港美股支持新浪与腾讯双源自动回退，基金、全球指数和期货查新浪行情。基金仅按盘中估值提醒。首次报价不提醒，每个条件每个方向每交易节最多一次。无条件时点铃铛可按品种档位临时盯盘（国债 ±0.5%、股指与贵金属及外盘 ±2%、其余 ±3%）。" },
     } },
     { id = "codes", title = "代码速查", children = {
+        island.prefs.row { title = "基金净值与场内价格",
+            description = "OF000001 或 000001.OF 查华夏成长，000001 仍是平安银行。场内基金如 161725 看成交价，OF161725 看净值。盘中估值仅供参考，提醒按估值触发。货币基金如 OF000198 看万份收益和七日年化。" },
         island.prefs.row { title = "沪深京、港股、美股与全球指数",
             description = "沪深京：600519、510300、920001；指数：sh000001（上证）、sz399001（深成）、sz399006（创业板）。港股：00700、HSI、HSTECH。美股：AAPL、BRK.B、IXIC、NDX、INX、DJI。日本指数：N225 日经 225、TOPIX 东证指数（北京时间）。" },
         island.prefs.row { title = "国内期货 · 金属、能源与黑色（0 为主连，或填 4 位年月如 AU2702）",
@@ -578,7 +584,6 @@ local function parse_sina_body(reply)
 end
 
 local function sina_stock_quote(row, f)
-    if type(f) ~= "table" then return end
     local market, code = row.market, row.code:sub(3)
     local name, last, prev, open, high, low, ts, day, time, digits, unit, is_idx
     local vol, turnover, turnover_rate, pe, mcap, wk52_h, wk52_l, bid, ask, bid_vol, ask_vol, book_b, book_a
@@ -687,7 +692,6 @@ local function clean_future_name(row, raw_gbk)
 end
 
 local function sina_quote(row, f)
-    if type(f) ~= "table" then return end
     local market = row.market
     local raw_name, Y, M, D, hh, mm, ss, last, prev, open, high, low, digits
     local vol, oi, oi_diff, avg, bid, ask, bid_vol, ask_vol, book_b, book_a, limit_up, limit_down
@@ -757,7 +761,36 @@ local function sina_quote(row, f)
         digits = digits, unit = row.def and row.def.unit, src = "sina" }
 end
 
-local function parse_sina(row, fields)
+-- f_ 是已披露数据，fu_ 是估值。估值按自己的基准和涨幅显示，同日净值披露后以净值为准。
+local function sina_fund_quote(f, fu)
+    local nav, total, previous = tonumber(f[2]), tonumber(f[3]), price(f[4])
+    local estimate = fu and fu[8] > f[5]
+    local date = estimate and fu[8] or f[5]
+    local time = estimate and fu[2] or "00:00:00"
+    local Y, M, D = date:match("^(%d%d%d%d)%-(%d%d)%-(%d%d)$")
+    local y, m, d, h, mi, s = valid_ymd_hms(Y, M, D, time:match("^(%d%d):(%d%d):(%d%d)$"))
+    local day = Y .. M .. D
+    local q = { name = gbk_to_utf8(f[1]), day = day, session = day, ts = civil_ts(y, m, d, h, mi, s),
+        time = estimate and time:sub(1, 5) or "", digits = 4, src = "sina",
+        last = nav, nav_date = f[5], estimate = estimate }
+    -- 货币基金的前值列留空，前两列分别是万份收益和七日年化，均不计作涨跌。
+    if f[4] == "" then
+        q.annual = ("%.3f%%"):format(total)
+    else
+        q.nav, q.total = nav, total
+        if estimate then
+            q.last, q.prev, q.pct = price(fu[3]), price(fu[4]), tonumber(fu[7])
+        else
+            q.prev, q.pct = previous, (nav - previous) / previous * 100
+        end
+    end
+    return q
+end
+
+local function parse_sina(row, data)
+    local fields = data[row.sina_key]
+    if type(fields) ~= "table" then return end
+    if row.market == fund then return sina_fund_quote(fields, data[row.estimate_key]) end
     if row.market.kind == "stock" then return sina_stock_quote(row, fields) end
     return sina_quote(row, fields)
 end
@@ -765,7 +798,10 @@ end
 local function instrument(code, info)
     local market, sina_key, qt_key, def = meta_for(code, info)
     if not market then return end
-    return { code = code, market = market, sina_key = sina_key, qt_key = qt_key, def = def }
+    local row = { code = code, market = market, sina_key = sina_key, qt_key = qt_key, def = def }
+    if market == fund then row.estimate_key = "fu_" .. code:sub(3) end
+    row.sina_codes = row.estimate_key and sina_key .. "," .. row.estimate_key or sina_key
+    return row
 end
 
 local function quote_options(qt, codes)
@@ -795,7 +831,7 @@ verify = function(code, done)
                     q = data and quote(row, data[row.qt_key])
                 else
                     local data = parse_sina_body(reply)
-                    q = data and parse_sina(row, data[row.sina_key])
+                    q = data and parse_sina(row, data)
                 end
                 -- 周末、长假可以用最近收盘；避免把多年未更新的退市记录当作可用标的。
                 if q and q.ts <= row.now.ts + 60 and q.ts >= row.now.ts - 15 * 86400 then
@@ -803,7 +839,7 @@ verify = function(code, done)
                 elseif fallback then request(not qt, false)
                 else done() end
             end
-            cancel = http.request_async(quote_options(qt, qt and row.qt_key or row.sina_key), receive)
+            cancel = http.request_async(quote_options(qt, qt and row.qt_key or row.sina_codes), receive)
             if not cancel then receive() end
         end
         request(row.qt_key and stock_src == "tencent", row.qt_key ~= nil)
@@ -820,7 +856,8 @@ verify = function(code, done)
 end
 
 local function current(q, now)
-    return q and now.live and q.ts >= now.seg_start and now.ts - q.ts <= 120
+    -- 基金估值按数分钟一笔发布，同一交易时段的相邻两笔可能相隔超过两分钟。
+    return q and now.live and q.ts >= now.seg_start and (q.estimate or now.ts - q.ts <= 120)
 end
 
 -- 自动上岛、轮询和提醒只认新鲜的盘中报价。
@@ -832,11 +869,11 @@ local function has_change(row)
     local now = row.now
     if now.live then return trading(row) end
     -- 午休和收盘保留本交易节涨跌；周末夜盘可能与周一同节，全天休市时不能沿用。
-    return row.q and now.label ~= "休市" and row.q.session == now.session
+    return row.q and row.q.pct and now.label ~= "休市" and row.q.session == now.session
 end
 
 local function enabled(row)
-    return not row.muted and (row.upper or row.lower or row.swing or row.quick)
+    return not row.muted and not (row.q and row.q.annual) and (row.upper or row.lower or row.swing or row.quick)
 end
 
 local function crossed(row, old)
@@ -868,7 +905,7 @@ local function percent(value)
 end
 
 local function amount(q, value)
-    return string.format(q.digits == 3 and "%.3f" or "%.2f", value)
+    return string.format("%." .. q.digits .. "f", value)
 end
 
 local function change_amount(q, value)
@@ -927,11 +964,12 @@ end
 local function notice(hits, discreet)
     local q, more = hits[1].row.q, #hits > 1
     local color = more and blue or tint(q.pct).ink
-    local name = discreet and "自选行情" or q.name
+    local function label(quote) return quote.estimate and "估值 " .. quote.name or quote.name end
+    local name = discreet and "自选行情" or label(q)
     local title, detail
     if more or discreet then
         title = text(more and #hits .. " 只自选触发提醒" or "自选触发提醒", "title")
-        detail = discreet and "点按切换关注" or name .. "  ·  " .. hits[2].row.q.name
+        detail = discreet and "点按切换关注" or name .. "  ·  " .. label(hits[2].row.q)
     else
         -- 长名称优先截断，留出完整的触发条件；同时到价和达幅时各占一行。
         local reasons = hits[1].reasons
@@ -984,6 +1022,14 @@ end
 local function sina_cn_hk_series(reply, row)
     local list = sina_minute_list(decode(reply))
     if not list then return end
+    if list.detail then
+        -- 基金分时有数据时是交替的「时间,估值」串，无分时时和沪深行情一样是空数组。
+        local estimates = {}
+        for time, value in list.detail:gmatch("(%d%d:%d%d),([%d.]+)") do
+            estimates[#estimates + 1] = { m = time, p = value }
+        end
+        list = estimates
+    end
     if #list == 0 then return nil, true end
     local points, last_hm = {}, 0
     local keep_avg = not row.q.is_idx
@@ -1179,7 +1225,8 @@ local function chart(row, tone, h_idx)
     local active_idx = h_idx and math.min(h_idx, #points) or nil
     local h_pt = active_idx and points[active_idx] or nil
     local plot = ui.canvas(320, 118, function(g)
-        local high, low = math.max(q.high, q.prev), math.min(q.low, q.prev)
+        local high, low = q.prev, q.prev
+        if not q.estimate then high, low = math.max(q.high, high), math.min(q.low, low) end
         for _, pt in ipairs(points) do
             high, low = math.max(high, pt[2]), math.min(low, pt[2])
             if show_vwap and pt[3] then high, low = math.max(high, pt[3]), math.min(low, pt[3]) end
@@ -1418,11 +1465,41 @@ end
 
 local function row_status(entry)
     local q, now = entry.q, entry.now
+    local stamp = q and ((q.day ~= now.day and q.day:sub(5,6) .. "/" .. q.day:sub(7) .. " " or "") .. q.time) or ""
+    if entry.market == fund and q then
+        if not q.estimate then stamp = q.nav_date:sub(6):gsub("-", "/") end
+        local label = q.estimate and "估值" or q.annual and "万份收益" or "单位净值"
+        return entry.failed, entry.failed and "上次" .. label or label, stamp
+    end
     local stale = entry.failed or now.live and not current(q, now)
     local status = entry.failed and (q and "上次报价" or "暂无报价") or not q and "更新中"
         or now.live and q.ts < now.seg_start and "休市或未更新" or stale and "延迟" or now.label
-    local stamp = q and ((q.day ~= now.day and q.day:sub(5,6) .. "/" .. q.day:sub(7) .. " " or "") .. q.time) or ""
     return stale, status, stamp
+end
+
+local function fund_page(row, tone, h_idx)
+    local q = row.q
+    if q.estimate then
+        return ui.hstack { key = "estimate", spacing = 16, frame = { w = "fill" },
+            chart(row, tone, h_idx),
+            ui.vstack { align = "end", spacing = 5, frame = { w = 94 },
+                text(q.nav_date:sub(6):gsub("-", "/") .. " 净值", "caption", gray),
+                text(amount(q, q.nav), "metric"),
+                text("累计净值", "caption", gray), text(amount(q, q.total), "metric") } }
+    end
+    local function stat(label, value, color)
+        return ui.vstack { spacing = 6, frame = { w = "fill" },
+            text(label, "caption", gray), text(value, "title", color) }
+    end
+    local stats
+    if q.annual then
+        stats = ui.hstack { stat("万份收益", amount(q, q.last)), stat("七日年化", q.annual) }
+    else
+        stats = ui.hstack { stat("单位净值", amount(q, q.nav)), stat("累计净值", amount(q, q.total)),
+            stat("前次净值", amount(q, q.prev)), stat("净值变动", percent(q.pct), tint(q.pct).ink) }
+    end
+    return ui.vstack { key = "nav", spacing = 18, frame = { w = "fill", h = 136 },
+        text(q.nav_date, "subtitle", gray), stats }
 end
 
 local function chart_page(row, tone, h_idx)
@@ -1459,7 +1536,12 @@ local function overview_item(entry, columns)
     local status_color = stale and C.warning or gray
     if columns == 1 then
         -- 固定右侧读数列，长名称只占左侧余宽；缺报时仍保留代码和状态。
-        local base = q and (entry.market.kind == "stock" and "昨收 " or "昨结 ") .. amount(q, q.prev)
+        local base
+        if q and q.prev then
+            local label = entry.market.kind == "stock" and "昨收 " or "昨结 "
+            if entry.market == fund then label = q.estimate and "基准 " or "前值 " end
+            base = label .. amount(q, q.prev)
+        end
         return ui.hstack { spacing = 10, padding = { left = 14, right = 12 }, frame = { w = "fill" },
             ui.vstack { align = "start", spacing = 1, frame = { w = "fill" },
                 ui.hstack { spacing = 4, frame = { w = "fill" }, title, badge },
@@ -1468,10 +1550,11 @@ local function overview_item(entry, columns)
                 text(status, "label", status_color), q and text(stamp, "caption", gray) or nil },
             ui.vstack { align = "end", spacing = 1, frame = { w = 98 },
                 price_node or text("—", "metric", gray),
-                q and text(avg or base, "caption", avg and amber_text or gray) or nil },
+                base and text(avg or base, "caption", avg and amber_text or gray) or nil },
             ui.vstack { align = "end", spacing = 1, frame = { w = 78 },
-                pct or text("—", "metric", gray),
-                color and text(change_amount(q, q.last), "caption", color, "ldiff:" .. code) or nil },
+                pct or text(q and q.annual or "—", "metric", gray),
+                color and text(change_amount(q, q.last), "caption", color, "ldiff:" .. code)
+                    or q and q.annual and text("七日年化", "caption", gray) or nil },
         }, name
     end
 
@@ -1638,12 +1721,13 @@ local function view(s)
     local name = q and q.name or row.name or display(code, row.ticker)
     local price_text = q and amount(q, q.last) or "—"
     local pct = show_change and text(percent(q.pct), "metric", color, code .. ":pct") or nil
-    local reading = pct or text(row.now.live and status or row.now.label, "caption", gray)
+    local compact_label = row.market == fund and status or row.now.label
+    local reading = pct or text(row.now.live and status or compact_label, "caption", gray)
     local mark = show_change and direction(q.pct, code)
         or ui.symbol(stale and "History" or "Clock", { key = code .. ":old", size = 16, color = gray })
     local compact = { leading = ui.hstack { spacing = 5, mark,
         ui.text(name, { key = code .. ":name", frame = { max_w = 78 } }),
-        show_change and not row.now.live and text(row.now.label, "caption", gray) or nil },
+        show_change and (row.market == fund or not row.now.live) and text(compact_label, "caption", gray) or nil },
         trailing = ui.hstack { spacing = 7, text(price_text, "metric", color, code .. ":price"), reading } }
     if s.discreet then compact = { leading = ui.hstack { frame = { w = "fit" }, spacing = 4, mark, reading } } end
     compact.vertical = show_change and vertical(row, mark, color) or mark
@@ -1675,7 +1759,7 @@ local function view(s)
     local leading = ui.vstack { spacing = 4,
         ui.button(ui.hstack { spacing = 3, ui.symbol("ChevronLeft", { size = 12 }), text("总览", "caption") },
             close_detail, { key = "back", accessible_name = "返回自选总览", frame = { w = 62, h = 20 } }),
-        ui.button(ui.hstack { spacing = 3,
+        (row.market ~= fund or q and q.estimate) and ui.button(ui.hstack { spacing = 3,
             ui.symbol(row.muted and "QuietHours" or "Bell", { size = 12 }),
             text(row.muted and "静音" or on and "提醒" or "盯盘", "caption") },
             function()
@@ -1686,7 +1770,7 @@ local function view(s)
                 end
                 act:set {}
             end, { key = code .. ":" .. label, accessible_name = label, selected = not not on,
-                accent = on and blue or nil, frame = { w = 62, h = 20 } }),
+                accent = on and blue or nil, frame = { w = 62, h = 20 } }) or nil,
     }
 
     local vwap = live_vwap(row)
@@ -1700,7 +1784,7 @@ local function view(s)
         local h_avg = show_avg and h_pt[3] or nil
         local sub = { spacing = 8,
             text(display(code, row.ticker) .. (q.unit and "  " .. q.unit or ""), "caption", gray),
-            ui.text("分时 " .. (h_pt[4] or ""), { key = code .. ":htime", style = "caption", color = blue, transition = "none" }) }
+            ui.text((q.estimate and "估值 " or "分时 ") .. (h_pt[4] or ""), { key = code .. ":htime", style = "caption", color = blue, transition = "none" }) }
         if h_avg then
             sub[#sub + 1] = ui.text("均 " .. amount(q, h_avg), { key = code .. ":avg", style = "caption", color = amber_text, transition = "none" })
         end
@@ -1738,9 +1822,9 @@ local function view(s)
             ui.hstack(sub),
         }
     end
-    local c_page = chart_page(row, tone, s.hover)
+    local c_page = q and row.market == fund and fund_page(row, tone, s.hover) or chart_page(row, tone, s.hover)
     local init_dp = math.max(1, math.min(2, s.detail_page or 1))
-    local bottom = q and ui.pager {
+    local bottom = q and row.market ~= fund and ui.pager {
         key = "detail:" .. code, initial_page = init_dp,
         on_change = function(pg)
             detail_page = pg
@@ -1819,7 +1903,14 @@ local function load_minutes(force)
         minutes, row.loading = cancel, cancel ~= nil
         if not cancel then row.fetched = nil end
     end
-    if row.qt_key then
+    if row.market == fund then
+        if row.q.estimate then
+            request_min({
+                url = "https://app.xincai.com/fund/api/openapi.php/XinCaiFundService.getFundYuCeNav?symbol=" .. row.code:sub(3) .. "&___qn=3",
+                headers = { Referer = "https://finance.sina.com.cn" }, timeout_ms = 6000,
+            }, sina_cn_hk_series)
+        end
+    elseif row.qt_key then
         local opts, parser = stock_minute_spec(row, stock_src)
         local alt = stock_src == "sina" and "tencent" or "sina"
         request_min(opts, parser, alt)
@@ -1887,13 +1978,21 @@ local function wake_after(delay)
     end)
 end
 
+-- 估值按分钟查询，净值和货币收益在盘外也会披露，按整点查询。与股票混排时仍用同一个计时器。
+local function fund_period(row)
+    return (row.now.live or row.now.closing) and not (row.q and row.q.annual) and 60 or 3600
+end
+
 local function schedule()
     -- 共用一个定时器，最早切换时段的市场先唤醒；全部缺报时降频。
     local delay = math.huge
     for _, row in ipairs(rows) do
         delay = math.min(delay, row.now.wait)
         if row.market.roll then delay = math.min(delay, 86400 - row.now.ts % 86400) end
-        if row.now.live or row.now.closing then
+        if row.market == fund then
+            local period = fund_period(row)
+            delay = math.min(delay, period - row.now.ts % period)
+        elseif row.now.live or row.now.closing then
             delay = math.min(delay, (row.now.closing or trading(row)) and poll_sec or 60)
         end
     end
@@ -1936,11 +2035,13 @@ local function apply_quotes(batch, parse, round)
         local row = rows[i]
         local q = parse(row)
         local old, now = row.q, row.now
+        -- 披露数据只有日期。同日从分时估值切到净值时，以日值替换整条估值曲线。
+        local published = old and old.estimate and q and not q.estimate and q.day == old.day
         -- 同源拒绝时间倒退；跨源切源或回退时，盘中容许 120 秒时钟差，休市按交易节对齐收盘快照。
         local stale_cross = old and q and q.src ~= old.src
             and (q.session < old.session or (now.live and q.ts < old.ts - 120))
         if q and (q.ts > now.ts + 60
-            or (old and q.src == old.src and q.ts < old.ts)
+            or (old and q.src == old.src and q.ts < old.ts and not published)
             or stale_cross) then
             q = nil
         end
@@ -1955,7 +2056,7 @@ local function apply_quotes(batch, parse, round)
                 q.limit_up, q.limit_down = q.limit_up or old.limit_up, q.limit_down or old.limit_down
             end
             if not row.failed then round.previous[i] = old end
-            if old and q.session ~= old.session then
+            if old and (q.session ~= old.session or published) then
                 if i == focus then
                     cancel_minutes()
                     hover_idx = false
@@ -2013,7 +2114,7 @@ local function send_qt_batch(batch, codes, round, can_fallback)
                 if pending_qt ~= fb_cancel then return end
                 pending_qt = nil
                 local fb_data = parse_sina_body(fb_reply)
-                apply_quotes(batch, function(row) return fb_data and sina_stock_quote(row, fb_data[row.sina_key]) end, round)
+                apply_quotes(batch, function(row) return fb_data and parse_sina(row, fb_data) end, round)
                 finish_round(round)
             end)
             if fb_cancel then pending_qt = fb_cancel; return end
@@ -2038,7 +2139,7 @@ local function send_sina_batch(batch, codes, round, can_fallback)
         local parsed, main_batch, fb_batch, fb_codes = {}, {}, {}, {}
         for _, i in ipairs(batch) do
             local row = rows[i]
-            parsed[row] = data and parse_sina(row, data[row.sina_key])
+            parsed[row] = data and parse_sina(row, data)
             -- 按标的补查，避免同批指数或期货有报价时掩盖股票空行。
             if row.qt_key and can_fallback and not parsed[row] then
                 fb_batch[#fb_batch + 1], fb_codes[#fb_codes + 1] = i, row.qt_key
@@ -2063,6 +2164,12 @@ local function send_sina_batch(batch, codes, round, can_fallback)
     return cancel ~= nil
 end
 
+local function due(row)
+    if row.market ~= fund then return row.now.live or row.now.closing end
+    local t = row.now.ts
+    return t - t % fund_period(row) > row.polled
+end
+
 refresh = function(source)
     if #rows == 0 then return end
     -- 时段结束立即退出活跃，不等待补报或其他市场的网络请求。
@@ -2075,11 +2182,12 @@ refresh = function(source)
     refresh_sessions()
     for i, row in ipairs(rows) do
         if row.now.live then closing_in = math.min(closing_in, row.now.wait) end
-        if source ~= "tick" or row.now.live or row.now.closing then
+        if source ~= "tick" or due(row) then
+            row.polled = row.now.ts
             if row.qt_key and stock_src == "tencent" then
                 qt_batch[#qt_batch + 1], qt_codes[#qt_codes + 1] = i, row.qt_key
             else
-                sina_batch[#sina_batch + 1], sina_codes[#sina_codes + 1] = i, row.sina_key
+                sina_batch[#sina_batch + 1], sina_codes[#sina_codes + 1] = i, row.sina_codes
             end
         end
     end
@@ -2119,7 +2227,7 @@ local function configure(settings)
     for _, item in ipairs(type(settings.watchlist) == "table" and settings.watchlist or {}) do
         local code = type(item) == "table" and item.enabled ~= false and symbol(item.code)
         if code and not seen[code] and #next_rows < 24 then
-            local upper, lower, swing = rules(item)
+            local upper, lower, swing = rules(item, code)
             local row = previous[code]
             local checked = type(item.info) == "table" and tonumber(item.info.checked) or nil
             if not row or row.snapshot ~= checked then

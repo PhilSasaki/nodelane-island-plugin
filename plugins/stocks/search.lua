@@ -60,7 +60,8 @@ return function(ctx, watchlist, symbol, display, gbk, verify)
         query, results, notice, last_added = text:match("^%s*(.-)%s*$"), {}, nil, nil
         if query == "" then return end
         if #query > 80 or query:find("%c") then notice = "请输入较短的名称或证券代码"; return end
-        local term, job = query:upper(), {}
+        -- 两种基金代码共用搜索缓存，精确匹配时都优先显示基金净值。
+        local term, job = query:upper():gsub("^(%d+)%.OF$", "OF%1"), {}
         task = job
         local entries, hits, online, async
         local function finish()

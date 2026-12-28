@@ -1,7 +1,7 @@
 local http, json = require "island.http", require "island.json"
 local M = {}
 
-local labels = { sh = "沪市", sz = "深市", bj = "北交所", hk = "港股", us = "美股",
+local labels = { sh = "沪市", sz = "深市", bj = "北交所", hk = "港股", us = "美股", of = "基金净值",
     nf_ = "国内期货", hf_ = "外盘期货", gi_ = "全球指数" }
 local hk_index = { HSI = true, HSTECH = true, HSCEI = true }
 local us_index = { DJI = true, INX = true, IXIC = true, NDX = true }
@@ -28,7 +28,7 @@ local function add(hits, market, code, name, fund)
     elseif not code:match("^%d%d%d%d%d%d$") or market == "sz" and not code:match("^[013]")
         or market == "sh" and not code:match("^[056]") then return end
     local label = labels[market]
-    if #market == 2 then
+    if #market == 2 and market ~= "of" then
         local index = market == "us" and code:sub(1, 1) == "." or market == "hk" and hk_index[code]
             or market == "sh" and code:match("^000") or market == "sz" and code:match("^399")
             or market == "bj" and code:match("^899")
@@ -39,7 +39,7 @@ local function add(hits, market, code, name, fund)
     hits[#hits + 1] = { code = market .. code, name = name, market = label }
 end
 
--- 新浪 11 含沪深京指数，203 为场内基金；85/87/88 分别含商品合约、主连和中金所合约。
+-- 新浪 11 含沪深京指数，85/87/88 分别含商品合约、主连和中金所合约。
 local sina_market = { ["31"] = "hk", ["33"] = "hk", ["41"] = "us", ["86"] = "hf_",
     ["85"] = "nf_", ["87"] = "nf_", ["88"] = "nf_" }
 
@@ -52,7 +52,8 @@ local function sina(body, convert)
         if kind then
             valid = true
             local market = sina_market[kind]
-            if kind == "11" or kind == "203" then market, code = code:match("^(%l%l)(%d+)$") end
+            -- 同一基金可能同时有 of 净值和沪深场内报价（203），两种代码分别保留。
+            if kind == "11" or kind == "203" or code:match("^of%d") then market, code = code:match("^(%l%l)(%d+)$") end
             if market and #name <= 80 then add(hits, market, code, convert(name), kind == "203") end
         end
     end
@@ -78,7 +79,8 @@ local function tencent(body)
                 code = "." .. code:gsub("^%.", "")
             end
             local fund = kind:match("ETF$") or kind:match("LOF$")
-            if kind == "GP" or kind == "GP-A" or kind == "ZS" or fund then
+            if market == "jj" then add(hits, "of", code, name)
+            elseif kind == "GP" or kind == "GP-A" or kind == "ZS" or fund then
                 add(hits, market, code, name, fund)
             end
         end
@@ -86,7 +88,7 @@ local function tencent(body)
     return valid and hits
 end
 
-local east_market = { ["105"] = "us", ["106"] = "us", ["107"] = "us", ["116"] = "hk",
+local east_market = { ["105"] = "us", ["106"] = "us", ["107"] = "us", ["116"] = "hk", ["150"] = "of",
     ["113"] = "nf_", ["114"] = "nf_", ["115"] = "nf_", ["142"] = "nf_", ["220"] = "nf_", ["225"] = "nf_" }
 -- 东财 NDX 指纳综，NDX100 才是纳指 100。
 local east_us = { NDX = "IXIC", NDX100 = "NDX", SPX = "INX", DJIA = "DJI" }
@@ -129,6 +131,7 @@ function M.search(query, gbk_to_utf8, done)
     local s = query:upper()
     query = query:match("^us(%u[%u.%-]*)$") or s:match("^US%.(.+)$") or s:match("^(.+)%.US$")
         or s:match("^HK%.?(%d+)$") or s:match("^HK%.?(HS%u+)$") or s:match("^(.+)%.HK$")
+        or s:match("^OF(%d+)$") or s:match("^(%d+)%.OF$")
         or s:match("^[NH]F_(%w+)$") or s:match("^(%w+)%.F$") or s:match("^GI_(%w+)$") or query
     local key = query:gsub("^%.(%a+)$", "%1"):gsub("^(%a+)%-(%a)$", "%1.%2")
     key = key:gsub("[^%w._~%-]", function(c) return ("%%%02X"):format(c:byte()) end)
