@@ -420,7 +420,7 @@ impl Cache {
 
 /// Calls a WinRT factory vtable method without going through `windows`'s process-global
 /// `FactoryCache`, ensuring all activation factories release cleanly before `RoUninitialize`.
-unsafe fn factory_call<T: Interface>(
+pub(super) unsafe fn factory_call<T: Interface>(
     _projected_method: impl FnOnce() -> Result<T>,
     invoke: impl FnOnce(*mut *mut c_void) -> HRESULT,
 ) -> Result<T> {
@@ -433,7 +433,7 @@ unsafe fn factory_call<T: Interface>(
 
 /// Awaits a WinRT `IAsyncOperation<T>` on the worker's private STA with bounded timeout and
 /// immediate cancellation/disconnection safety for unloadable DLLs (`discovery.rs:266-285`).
-fn await_op<Op, H, T>(
+pub(super) fn await_op<Op, H, T>(
     op: &Op,
     set_completed: impl FnOnce(&Op, Option<&H>) -> Result<()>,
     get_results: impl FnOnce(&Op) -> Result<T>,
@@ -445,10 +445,14 @@ fn await_op<Op, H, T>(
 where
     H: Interface,
 {
-    let remaining = batch.remaining()?;
+    let Some((remaining, done)) = batch.remaining().zip(Event::new().ok()) else {
+        // The asynchronous operation already exists, but no delegate was registered.
+        let _ = cancel(op);
+        let _ = close(op);
+        return None;
+    };
     let wait = remaining.min(max_wait);
     let ms = wait.as_millis().min(u128::from(u32::MAX - 1)) as u32;
-    let done = Event::new().ok()?;
     // SAFETY: `Option<&H>` in `set_completed` uniquely unifies `H` with `Op`'s
     // `AsyncOperationCompletedHandler<T>`, matching `completion`'s 2-arg Invoke ABI.
     let handler: H = unsafe { completion(done.clone()) };
@@ -481,7 +485,7 @@ where
 macro_rules! await_async {
     ($op_res:expr, $batch:expr, $max_wait:expr) => {{
         match $op_res {
-            Ok(ref op) => await_op(
+            Ok(ref op) => $crate::bt_ext::bas_gatt::await_op(
                 op,
                 |o, h| o.SetCompleted(h),
                 |o| o.GetResults(),
@@ -494,6 +498,8 @@ macro_rules! await_async {
         }
     }};
 }
+
+pub(super) use await_async;
 
 struct StaFactories {
     ble: IBluetoothLEDeviceStatics,
@@ -509,7 +515,7 @@ impl StaFactories {
     }
 }
 
-struct BleDeviceGuard(BluetoothLEDevice);
+pub(super) struct BleDeviceGuard(pub(super) BluetoothLEDevice);
 
 impl Drop for BleDeviceGuard {
     fn drop(&mut self) {
@@ -517,7 +523,7 @@ impl Drop for BleDeviceGuard {
     }
 }
 
-struct GattServiceGuard(GattDeviceService);
+pub(super) struct GattServiceGuard(pub(super) GattDeviceService);
 
 impl Drop for GattServiceGuard {
     fn drop(&mut self) {
@@ -562,7 +568,10 @@ fn open_ble_by_address(
     await_async!(op, batch, OPEN_TIMEOUT)
 }
 
-fn read_ibuffer(reader_statics: &IDataReaderStatics, buffer: &IBuffer) -> Option<Vec<u8>> {
+pub(super) fn read_ibuffer(
+    reader_statics: &IDataReaderStatics,
+    buffer: &IBuffer,
+) -> Option<Vec<u8>> {
     let length = buffer.Length().ok()? as usize;
     if !(1..=64).contains(&length) {
         return None;
@@ -583,7 +592,7 @@ fn read_ibuffer(reader_statics: &IDataReaderStatics, buffer: &IBuffer) -> Option
     ok.then_some(bytes)
 }
 
-fn find_characteristic(
+pub(super) fn find_characteristic(
     service: &GattDeviceService,
     uuid: GUID,
     batch: &Batch,

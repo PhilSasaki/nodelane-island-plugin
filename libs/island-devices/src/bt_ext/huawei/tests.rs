@@ -7,9 +7,9 @@ use crate::{
 #[test]
 #[ignore = "需要在 Windows 上配对并连接 HUAWEI FreeClip 2"]
 fn live_freeclip_2() {
-    let mut reader = Reader::start(Mta::acquire().unwrap(), None).unwrap();
+    let mut reader = Reader::start(Some(Mta::acquire().unwrap()), None).unwrap();
     let start = Instant::now();
-    let rows = reader.list(None, true).unwrap();
+    let rows = reader.list(None, true, false, false).unwrap();
     for dev in rows.iter().filter(|d| {
         d.name.to_ascii_lowercase().contains("freeclip")
             || d.name.to_ascii_lowercase().contains("freebuds")

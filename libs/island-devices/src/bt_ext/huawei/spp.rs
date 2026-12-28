@@ -11,10 +11,7 @@ use std::{
 };
 use windows::{
     Win32::{
-        Devices::Bluetooth::{
-            AF_BTH, BLUETOOTH_DEVICE_INFO, BTHPROTO_RFCOMM, BluetoothGetDeviceInfo, SO_BTH_ENCRYPT,
-            SOCKADDR_BTH, SOL_RFCOMM,
-        },
+        Devices::Bluetooth::{AF_BTH, BTHPROTO_RFCOMM, SO_BTH_ENCRYPT, SOCKADDR_BTH, SOL_RFCOMM},
         Networking::WinSock::*,
     },
     core::GUID,
@@ -101,18 +98,7 @@ pub(super) fn read(
     batch: &Batch,
     opened: &mut Option<Instant>,
 ) -> Option<BtDeviceOverride> {
-    // 设备变化后异步队列里可能还有旧的 watch 快照。只核对本机连接，不搜索或唤醒耳机。
-    let mut info = BLUETOOTH_DEVICE_INFO {
-        dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
-        ..Default::default()
-    };
-    info.Address.Anonymous.ullLong = address;
-    // SAFETY: 传入按系统结构大小初始化的独占缓冲区，地址仅来自配对的经典蓝牙端点。
-    if unsafe { BluetoothGetDeviceInfo(None, &mut info) } != 0
-        || !info.fConnected.as_bool()
-        || !info.fAuthenticated.as_bool()
-        || batch.remaining().is_none()
-    {
+    if batch.remaining().is_none() || !super::super::connected_pair(address) {
         return None;
     }
     let deadline = batch.deadline.min(Instant::now() + Duration::from_secs(3));

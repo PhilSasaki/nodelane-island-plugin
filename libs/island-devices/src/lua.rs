@@ -263,11 +263,45 @@ extern "C-unwind" fn list(lua: Lua) -> c_int {
         BOOLEAN => unsafe { lua_toboolean(lua, 1) != 0 },
         _ => return lua.error(c"battery refresh must be a boolean"),
     };
-    match lua.state(|module| module.list(refresh)) {
+    let priority = match lua.kind(2) {
+        ..=0 => false,
+        // SAFETY: 第二个参数是已验证的布尔值；读取缓存时不触发探测。
+        BOOLEAN => refresh && unsafe { lua_toboolean(lua, 2) != 0 },
+        _ => return lua.error(c"battery priority must be a boolean"),
+    };
+    let monitor_case = match lua.kind(3) {
+        ..=0 => false,
+        // SAFETY: 第三个参数已确认是布尔值，仅在请求刷新时生效。
+        BOOLEAN => refresh && unsafe { lua_toboolean(lua, 3) != 0 },
+        _ => return lua.error(c"case monitoring must be a boolean"),
+    };
+    match lua.state(|module| module.list(refresh, priority, monitor_case)) {
         Some(Ok(devices)) => lua.devices(&devices, false),
         Some(Err(e)) => lua.failure(&e.to_string()),
         None => lua.failure("devices module is closed"),
     }
+}
+
+extern "C-unwind" fn poll_cases(lua: Lua) -> c_int {
+    let cases = lua
+        .state(|module| {
+            module
+                .battery
+                .as_ref()
+                .map(crate::battery::Reader::take_cases)
+        })
+        .flatten()
+        .unwrap_or_default();
+    // SAFETY: 每次压入一个键值对，rawset 消耗两个槽位，返回新建的独立表。
+    unsafe {
+        lua_createtable(lua, 0, cases.len() as c_int);
+        for (id, level) in cases {
+            lua.push(id.as_bytes());
+            lua_pushinteger(lua, level.into());
+            lua_rawset(lua, -3);
+        }
+    }
+    1
 }
 
 extern "C-unwind" fn poll(lua: Lua) -> c_int {
@@ -367,9 +401,10 @@ extern "C-unwind" fn luaopen_island_devices(lua: Lua) -> c_int {
             battery: None,
         })));
         lua_createtable(lua, 0, 0);
-        lua_createtable(lua, 0, 3);
+        lua_createtable(lua, 0, 4);
     }
     lua.function(c"list", list, 1, 2);
+    lua.function(c"poll_cases", poll_cases, 1, 2);
     lua.function(c"poll", poll, 1, 2);
     lua.function(c"watch", watch, 1, 2);
     1

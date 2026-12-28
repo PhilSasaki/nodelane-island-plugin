@@ -63,14 +63,20 @@ impl Module {
         }
     }
 
-    fn list(&mut self, refresh: bool) -> Result<Arc<Vec<Device>>> {
+    fn list(
+        &mut self,
+        refresh: bool,
+        priority: bool,
+        monitor_case: bool,
+    ) -> Result<Arc<Vec<Device>>> {
         let base = self.watch.as_ref().and_then(Watch::snapshot);
         // 显式开启后台采集后，即使 watch 尚未就绪或启动失败，回执也只读取缓存。
         if self.battery.is_none() && (refresh || self.host.is_none()) {
-            self.battery = Some(battery::Reader::start(self.mta()?, self.host)?);
+            // 冷启动时系统可能正在初始化 COM，不在插件消息泵上等待 MTA。
+            self.battery = Some(battery::Reader::start(self.mta.clone(), self.host)?);
         }
         if let Some(reader) = &mut self.battery {
-            return reader.list(base, refresh);
+            return reader.list(base, refresh, priority, monitor_case);
         }
         if let Some(snapshot) = base {
             return Ok(snapshot);

@@ -3,7 +3,7 @@
 @id          devices
 @name        显示与设备
 @description 显示蓝牙与 2.4G 无线鼠标、键盘、耳机、手柄等设备电量，提示连接和断开，可自定义设备名称、图标和显示数量
-@version     0.5.9
+@version     0.5.16
 @author      NodeLane
 @api         1
 @min_host    0.4.15
@@ -52,6 +52,12 @@ options = [
     { value = 60, label = "1 分钟" },
     { value = 300, label = "5 分钟" },
 ]
+
+[monitor_case]
+type = "toggle"
+label = "自动读取充电仓"
+description = "需开启自动刷新。监听 X5 Pro 状态通知，有仓电量就保存。仅在疑似入仓且缺少仓电量时快速补查，未上报时保留上次读数。"
+default = true
 
 [warning]
 type = "slider"
@@ -168,24 +174,41 @@ ffi.cdef [[
   void *CreateFileW(const uint16_t *, uint32_t, uint32_t, void *, uint32_t, uint32_t, void *);
   int GetFileSizeEx(void *, int64_t *);
   int ReadFile(void *, void *, uint32_t, uint32_t *, void *);
+  int WriteFile(void *, const void *, uint32_t, uint32_t *, void *);
   int CloseHandle(void *);
+  uint32_t GetEnvironmentVariableW(const uint16_t *, uint16_t *, uint32_t);
+  uint32_t GetCurrentThreadId(void);
+  int SHCreateDirectoryExW(void *, const uint16_t *, void *);
+  int MoveFileExW(const uint16_t *, const uint16_t *, uint32_t);
+  int DeleteFileW(const uint16_t *);
+  int32_t BCryptHash(void *, const void *, uint32_t, const char *, uint32_t, uint8_t *, uint32_t);
 ]]
-local function load_image(path)
-  if not path:match("^%a:[/\\]") or path:find("%z") then return end
-  local wide = ffi.new("uint16_t[?]", #path + 1)
-  if ffi.C.MultiByteToWideChar(65001, 8, path, #path, wide, #path) == 0 then return end
-  local file = ffi.C.CreateFileW(wide, 0x80000000, 1, nil, 3, 0, nil) -- 只读打开已有文件
+local function wide(s)
+  local buf = ffi.new("uint16_t[?]", #s + 1)
+  if ffi.C.MultiByteToWideChar(65001, 8, s, #s, buf, #s) ~= 0 then return buf end
+end
+
+local function read_file(path, limit)
+  if not path then return end
+  local file = ffi.C.CreateFileW(path, 0x80000000, 5, nil, 3, 0, nil) -- 只读，共享读和原子替换
   if file == ffi.cast("void *", -1) then return end
   local length, read = ffi.new("int64_t[1]"), ffi.new("uint32_t[1]")
   local size = ffi.C.GetFileSizeEx(file, length) ~= 0 and tonumber(length[0]) or 0
   local buffer
-  if size > 0 and size <= 32 * 1024 * 1024 then
+  if size > 0 and size <= limit then
     buffer = ffi.new("uint8_t[?]", size)
     if ffi.C.ReadFile(file, buffer, size, read, nil) == 0 then buffer = nil end
   end
   ffi.C.CloseHandle(file)
   if not buffer or read[0] ~= size then return end
-  local ok, image = pcall(ui.image_source, { bytes = ffi.string(buffer, size) })
+  return ffi.string(buffer, size)
+end
+
+local function load_image(path)
+  if not path:match("^%a:[/\\]") or path:find("%z") then return end
+  local bytes = read_file(wide(path), 32 * 1024 * 1024)
+  if not bytes then return end
+  local ok, image = pcall(ui.image_source, { bytes = bytes })
   if ok then return image end
 end
 
@@ -249,15 +272,31 @@ local PART_KEYS = {
   { "case",  "盒" },
 }
 
-local function normalize_parts(raw)
+local function device_model(dev)
+  local name = type(dev.name) == "string" and dev.name:lower() or ""
+  return name:gsub("[%s_%-]", ""), name
+end
+
+local function is_x5_pro(model)
+  return model == "edifierx5pro" or model == "漫步者x5pro"
+end
+
+local function valid_part(level, x5)
+  -- X5 Pro 的 0 表示该部件未上报，其他设备仍可显示真实的 0%。
+  return type(level) == "number" and level >= 0 and level <= 100
+    and (not x5 or (level >= 1 and level % 1 == 0))
+end
+
+local function normalize_parts(raw, x5)
   if type(raw) ~= "table" then return nil end
   local out, has_any = {}, false
   for _, spec in ipairs(PART_KEYS) do
     local key = spec[1]
     local entry = raw[key]
-    if type(entry) == "table" and type(entry.battery) == "number" and entry.battery >= 0 and entry.battery <= 100 then
+    local level = type(entry) == "table" and entry.battery
+    if valid_part(level, x5) then
       out[key] = {
-        battery = entry.battery,
+        battery = level,
         charging = type(entry.charging) == "boolean" and entry.charging or nil,
       }
       has_any = true
@@ -266,14 +305,98 @@ local function normalize_parts(raw)
   return has_any and out or nil
 end
 
+-- 仅在收到 X5 Pro 的实际电量时加载。磁盘只保存设备 ID 的 SHA-256 摘要和盒电量。
+local case_history, case_store
+local function case_root()
+  local buf = ffi.new("uint16_t[32768]")
+  local n = ffi.C.GetEnvironmentVariableW(wide("LOCALAPPDATA"), buf, 32768)
+  if n > 2 and n < 32768 and buf[1] == 58 and buf[2] == 92 then return buf end
+end
+
+local function load_cases()
+  local base = case_root()
+  if not base then return end
+  local n = 0
+  while base[n] ~= 0 do n = n + 1 end
+  local function path(suffix)
+    local buf = ffi.new("uint16_t[?]", n + #suffix + 1)
+    ffi.copy(buf, base, 2 * n)
+    for i = 1, #suffix do buf[n + i - 1] = suffix:byte(i) end
+    return buf
+  end
+  local dir = [[\Island\state]]
+  local file = dir .. [[\devices-x5-case.tsv]]
+  local store = { dir = path(dir), file = path(file), temp = path(file .. "." .. ffi.C.GetCurrentThreadId() .. ".tmp"),
+    bcrypt = ffi.load("bcrypt"), shell = ffi.load("shell32") }
+  local seen = {}
+  for line in (read_file(store.file, 4096) or ""):gmatch("([^\n]+)\n") do
+    local key, value = line:match("^([0-9a-f]+)\t([1-9]%d?%d?)\r?$")
+    if key and #key == 64 and not seen[key] and tonumber(value) <= 100 then
+      case_history[#case_history + 1] = { id = key, battery = tonumber(value) }
+      seen[key] = true
+      if #case_history == 32 then break end
+    end
+  end
+  return store
+end
+
+local function save_cases(store)
+  local lines = {}
+  for i, entry in ipairs(case_history) do lines[i] = entry.id .. "\t" .. entry.battery .. "\n" end
+  local data, written = table.concat(lines), ffi.new("uint32_t[1]")
+  store.shell.SHCreateDirectoryExW(nil, store.dir, nil)
+  local file = ffi.C.CreateFileW(store.temp, 0x40000000, 0, nil, 1, 0x80, nil) -- CREATE_NEW
+  if file == ffi.cast("void *", -1) then return end
+  local ok = ffi.C.WriteFile(file, data, #data, written, nil)
+  ffi.C.CloseHandle(file)
+  if ok == 0 or written[0] ~= #data or ffi.C.MoveFileExW(store.temp, store.file, 9) == 0 then
+    ffi.C.DeleteFileW(store.temp)
+  end
+end
+
+local function case_key(store, id)
+  -- Windows 10+ 的 BCRYPT_SHA256_ALG_HANDLE 伪句柄无需打开或关闭。
+  local hash = ffi.new("uint8_t[32]")
+  if store.bcrypt.BCryptHash(ffi.cast("void *", 0x41), nil, 0, id, #id, hash, 32) ~= 0 then return end
+  return (ffi.string(hash, 32):gsub(".", function(c) return string.format("%02x", c:byte()) end))
+end
+
+local function remember_case(id, parts)
+  if type(id) ~= "string" or not id:find("%S") then return parts end
+  if not case_history then
+    case_history = {}
+    local ok, store = pcall(load_cases)
+    if ok then case_store = store end
+  end
+  if case_store then
+    local ok, key = pcall(case_key, case_store, id)
+    if ok and key then id = key else case_store = nil end
+  end
+  local index
+  for i, entry in ipairs(case_history) do
+    if entry.id == id then index = i; break end
+  end
+  if parts and parts.case then
+    if index and case_history[index].battery == parts.case.battery then return parts end
+    if index then table.remove(case_history, index)
+    elseif #case_history == 32 then table.remove(case_history, 1) end
+    case_history[#case_history + 1] = { id = id, battery = parts.case.battery }
+    if case_store then pcall(save_cases, case_store) end
+  elseif index then
+    parts = parts or {}
+    parts.case = { battery = case_history[index].battery, previous = true }
+  end
+  return parts
+end
+
 -- 分体读数优先。连接提示或首次采样可能只有名称，不能把所有蓝牙耳机都当成耳塞。
 local function is_earbuds(dev, parts)
   if parts then return true end
   if dev.kind ~= "headphones" and dev.kind ~= "bluetooth" and dev.kind ~= "wireless" then return false end
-  local name = type(dev.name) == "string" and dev.name:lower() or ""
-  local model = name:gsub("[%s_%-]", "")
+  local model, name = device_model(dev)
   if model:find("airpodsmax") or model:find("freebudsstudio")
       or model:find("头戴") or model:find("頭戴") then return false end
+  if is_x5_pro(model) then return true end
   return (model:find("freeclip") or model:find("freearc") or model:find("airpods")
     or model:find("buds") or model:find("openfit") or model:find("opendots")
     or model:find("真无线") or model:find("真無線") or name:find("%f[%a]tws%f[%A]")
@@ -327,7 +450,7 @@ local function same_parts(a, b)
     local key = spec[1]
     local pa, pb = a[key], b[key]
     if (pa == nil) ~= (pb == nil) then return false end
-    if pa and (pa.battery ~= pb.battery or pa.charging ~= pb.charging) then
+    if pa and (pa.battery ~= pb.battery or pa.charging ~= pb.charging or pa.previous ~= pb.previous) then
       return false
     end
   end
@@ -343,7 +466,8 @@ local function preference_subtitle(item)
   for _, spec in ipairs(PART_KEYS) do
     local part = item.parts and item.parts[spec[1]]
     if part then
-      parts[#parts + 1] = spec[2] .. " " .. part.battery .. "%" .. (part.charging and " 充电" or "")
+      parts[#parts + 1] = spec[2] .. (part.previous and " 上次 " or " ") .. part.battery .. "%"
+        .. (part.charging and " 充电" or "")
       charging = charging or part.charging
     end
   end
@@ -457,13 +581,16 @@ local function disconnected_view(dev, kind)
   })
 end
 
-local function battery_items(rows)
+local function battery_items(rows, live)
   local list = {}
   for _, dev in ipairs(rows or {}) do
-    local parts = type(dev) == "table" and normalize_parts(dev.parts) or nil
-    if type(dev) == "table" and dev.connected ~= false
-      and (type(dev.battery) == "number" or (dev.battery == nil and (dev.charging == true or parts))) then
-      list[#list + 1] = device_item(dev, kinds[dev.kind] or kinds.wireless, parts)
+    if type(dev) == "table" and dev.connected ~= false then
+      local x5 = is_x5_pro(device_model(dev))
+      local parts = normalize_parts(dev.parts, x5)
+      if type(dev.battery) == "number" or (dev.battery == nil and (dev.charging == true or parts)) then
+        if live and x5 and (parts or dev.battery) then parts = remember_case(dev.id, parts) end
+        list[#list + 1] = device_item(dev, kinds[dev.kind] or kinds.wireless, parts)
+      end
     end
   end
   table.sort(list, function(a, b)
@@ -527,12 +654,16 @@ local function device_reading(item, id)
   return ui.hstack(reading)
 end
 
-local function part_readings(parts, id, height)
+local function part_readings(item, id, height)
+  local parts = item.parts
+  local total_only = parts.case and parts.case.previous and not (parts.left or parts.right)
   local column_width, divider = 38, math.min(32, height - 12)
-  local charging = false
-  -- 胶囊的总读数由整组接收，不能把总电量迁到某一只耳机或充电盒。
-  local columns = { key = "battery:" .. id, spacing = 3, frame = { w = "fit" }, shrink = false }
-  for i, spec in ipairs(PART_KEYS) do
+  local charging = total_only and item.charging or false
+  local columns = { spacing = 3, frame = { w = "fit" }, shrink = false }
+  -- 仅系统总电量时保留原读数，不生成空的左右耳列；分耳时由整组接收胶囊的总读数。
+  if total_only then columns[1] = device_reading(item, id) else columns.key = "battery:" .. id end
+  for i = total_only and 3 or 1, #PART_KEYS do
+    local spec = PART_KEYS[i]
     local key = spec[1] .. ":" .. id
     local part = parts[spec[1]]
     local level = part and part.battery
@@ -553,14 +684,17 @@ local function part_readings(parts, id, height)
     else
       label = ui.text(spec[3], { key = "part:label:" .. key, style = "label", color = color.secondary })
     end
-    if part and part.charging then
+    if part and part.previous then
+      label = ui.hstack { spacing = 2, frame = { w = "fit" }, label,
+        ui.text("上次", { key = "part:previous:" .. key, style = "caption", color = color.secondary }) }
+    elseif part and part.charging then
       charging = true
       label = ui.hstack { spacing = 2, frame = { w = "fit" }, label, bolt("part:bolt:" .. key) }
     end
     -- 固定三列和标签行高度，缺失读数与真实的 0% 分开处理。
     columns[#columns + 1] = ui.vstack { spacing = height <= 40 and 0 or 1, frame = { w = column_width },
       ui.text(level and level .. "%" or "--", { key = "part:value:" .. key,
-        style = "title", transition = "numeric", color = level and battery_tone(level) or color.secondary }),
+        style = "title", transition = "numeric", color = level and not part.previous and battery_tone(level) or color.secondary }),
       ui.zstack { frame = { w = column_width, h = 16 }, label },
     }
   end
@@ -582,7 +716,7 @@ local function device_row(item, height, paged)
   local charging = not item.parts and item.charging
   if item.parts then
     local part_charging
-    reading, part_charging = part_readings(item.parts, id, height)
+    reading, part_charging = part_readings(item, id, height)
     subtitle = ui.hstack { key = part_charging and "bolt:" .. id or nil, spacing = 5,
       ui.text(item.kind_label, { key = "row:kind:" .. id, style = "caption", color = color.secondary }),
       -- 只有整机上报充电时保留设备级提示，避免给未确认的部件加闪电。
@@ -796,7 +930,7 @@ local function update_low_alerts(items, quiet)
 end
 
 local function sync_battery(rows, force, quiet)
-  local list = battery_items(rows)
+  local list = battery_items(rows, true)
   local changed = not last_items or not same_battery(last_items, list)
   last_items, last_rows = list, rows
   if not changed and not force then return false end
@@ -836,12 +970,19 @@ local function preview(request)
   end
 end
 
-local function read_devices(refresh, settling_id)
-  local rows, err = devices.list(refresh)
+local function monitor_case()
+  return cfg.auto_refresh ~= false and cfg.monitor_case ~= false
+end
+
+local requested_monitor
+local function read_devices(refresh, settling_id, priority)
+  local monitor = refresh and monitor_case()
+  local rows, err = devices.list(refresh, priority == true, monitor)
   if not rows then
     island.log.warn("读取设备列表失败", err)
     return
   end
+  if refresh then requested_monitor = monitor end
   local current, receivers = nil, {}
   for _, dev in ipairs(rows) do
     -- 首次枚举不覆盖正在防抖的设备，保留事件到来前的在线状态。
@@ -865,6 +1006,54 @@ local function read_devices(refresh, settling_id)
   return rows, current, receivers[settling_id] == true
 end
 
+-- 设置可能在首次枚举完成前变更。仅在 X5 Pro 在线且订阅状态不符时补发一次。
+local function apply_monitor_case(rows)
+  if not rows or requested_monitor == monitor_case() then return end
+  for _, dev in ipairs(rows) do
+    if dev.connected ~= false and is_x5_pro(device_model(dev)) then
+      read_devices(true)
+      return
+    end
+  end
+end
+
+-- 音频端点、经典蓝牙和低功耗服务可能先后上线。每次连续缺失分耳只补采一次。
+local missing_x5, x5_retry = {}
+local function cancel_x5_retry()
+  if x5_retry then x5_retry:cancel(); x5_retry = nil end
+  missing_x5 = {}
+end
+
+local function missing_ears(dev)
+  if dev.connected == false or not dev.id or not is_x5_pro(device_model(dev)) then return false end
+  local parts = normalize_parts(dev.parts, true)
+  return not parts or not (parts.left or parts.right)
+end
+
+local function recover_x5(rows)
+  if not rows then return end
+  local current, started = {}, false
+  for _, dev in ipairs(rows) do
+    if missing_ears(dev) then
+      current[dev.id] = true
+      if not missing_x5[dev.id] then started = true end
+    end
+  end
+  missing_x5 = current
+  if not next(current) then cancel_x5_retry(); return end
+  if not started or x5_retry then return end
+  x5_retry = island.after(2500, function()
+    x5_retry = nil
+    -- 不使用触发定时器时的旧列表；期间可能已断开、恢复或换成另一副耳机。
+    for _, dev in ipairs(read_devices(false) or {}) do
+      if missing_x5[dev.id] and missing_ears(dev) then
+        read_devices(true, nil, true)
+        return
+      end
+    end
+  end)
+end
+
 local function set_refreshing(value, rows)
   local changed = refreshing ~= value
   refreshing = value
@@ -876,7 +1065,8 @@ end
 
 refresh_devices = function()
   -- list(true) 返回的设备列表可能还没有电量。采集期间只更新刷新按钮。
-  if refreshing or not read_devices(true) then return end
+  if refreshing or not read_devices(true, nil, true) then return end
+  cancel_x5_retry()
   set_refreshing(true)
   refresh_timeout = island.after(8000, function()
     refresh_timeout = nil
@@ -887,7 +1077,9 @@ end
 local function settle(event)
   local id = event.id
   pending[id] = nil
-  local rows, dev, online = read_devices(true, id)
+  local reconnect = event.action == "connected" and is_x5_pro(device_model(event))
+  missing_x5[id] = nil
+  local rows, dev, online = read_devices(true, id, reconnect)
   if not rows then
     if not have_baseline and not pending[id] then known[id] = nil end
     return
@@ -917,10 +1109,31 @@ local function settle(event)
   }
 end
 
+local function read_receipt()
+  -- 合盖可能使设备在插件收到通知前消失。原生模块单独保留每台 X5 Pro 的最后有效仓值。
+  for id, level in pairs(devices.poll_cases()) do
+    if valid_part(level, true) then remember_case(id, { case = { battery = level } }) end
+  end
+  return read_devices(false)
+end
+
+-- 订阅通知只更新读数，不能提前结束手动刷新，也不启动新的采集。
+island.on("island.devices.parts", function()
+  local rows = read_receipt()
+  if rows then sync_battery(rows) end
+end)
 -- 连接防抖和周期查询都不发布中间结果。收到回执后，读数和按钮一次更新。
 island.on("island.devices.battery", function()
   if refresh_timeout then refresh_timeout:cancel(); refresh_timeout = nil end
-  set_refreshing(false, read_devices(false))
+  local rows = read_receipt()
+  set_refreshing(false, rows)
+  apply_monitor_case(rows)
+  recover_x5(rows)
+end)
+-- 同一容器仍有在线音频接口时，经典地址重新就绪不产生第二条连接提醒。
+island.on("island.devices.classic_ready", function()
+  cancel_x5_retry()
+  read_devices(true, nil, true)
 end)
 set_refreshing(false, read_devices(true))
 local subscription = island.on("island.devices", function()
@@ -975,6 +1188,8 @@ island.on("settings", function(settings)
   end
   if previous_auto == false and cfg.auto_refresh ~= false and not refreshing then
     read_devices(true)
+  else
+    apply_monitor_case(last_rows)
   end
   if last_rows then sync_battery(last_rows, true, true) end
 end)
@@ -1039,6 +1254,7 @@ local function refresh_section()
     children = {
       prefs.setting { key = "auto_refresh" },
       prefs.setting { key = "refresh_interval" },
+      prefs.setting { key = "monitor_case" },
     },
   }
 end
@@ -1109,6 +1325,7 @@ island.preferences { mount = function(ctx)
 end }
 
 island.on("unload", function()
+  cancel_x5_retry()
   if battery_timer then battery_timer:cancel() end
   if refresh_timeout then refresh_timeout:cancel() end
   if watch then watch:cancel() end

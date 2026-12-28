@@ -34,7 +34,7 @@ struct Feed {
 impl Feed {
     fn publish(shared: &Mutex<Self>, source: Source, id: String, endpoint: Option<Endpoint>) {
         let mut pending = Vec::new();
-        let host = {
+        let (host, ready) = {
             let mut feed = shared.lock().expect("watch feed lock");
             let Feed {
                 inventory,
@@ -45,7 +45,7 @@ impl Feed {
             if names.is_empty() {
                 return;
             }
-            inventory.change((source, id), endpoint, |event| {
+            let ready = inventory.change((source, id), endpoint, |event| {
                 let mut queue = queue.lock().expect("event queue lock");
                 if queue.len() == CAPACITY {
                     queue.pop_front();
@@ -53,10 +53,13 @@ impl Feed {
                 queue.push_back(event);
                 pending.extend(names.keys().cloned());
             });
-            *host
+            (*host, ready)
         };
         // Never enter host code under the VM's locks. In particular a slow post
         // must not prevent cancel/GC from closing delivery and signaling the STA.
+        if ready && !shared.lock().expect("watch feed lock").names.is_empty() {
+            host.post(c"island.devices.classic_ready");
+        }
         for name in pending {
             if shared
                 .lock()

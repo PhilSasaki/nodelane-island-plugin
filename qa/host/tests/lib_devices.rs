@@ -1,4 +1,6 @@
 //! Exercise the distributed island.devices DLL through LuaJIT and the headless PluginHost.
+#[path = "common/appdata.rs"]
+mod appdata;
 #[allow(dead_code)]
 #[path = "common/watch.rs"]
 mod watch;
@@ -94,7 +96,11 @@ static BAD_POST: AtomicBool = AtomicBool::new(false);
 fn event_names(plugin: u64) -> &'static [&'static CStr] {
     match plugin {
         PLUGIN => &[c"island.devices"],
-        BATTERY => &[c"island.devices.battery", c"island.devices"],
+        BATTERY => &[
+            c"island.devices.battery",
+            c"island.devices.parts",
+            c"island.devices",
+        ],
         OWNER => &[c"devices.owner"],
         SURVIVOR => &[c"devices.survivor"],
         MULTI => &[c"devices.shared", c"设备.变化"],
@@ -109,7 +115,12 @@ unsafe extern "C" fn post(
     len: usize,
 ) -> c_int {
     // SAFETY: Per island.h a non-null event points to a C string for the duration of post.
-    let named = !event.is_null() && event_names(plugin).contains(&unsafe { CStr::from_ptr(event) });
+    let named = !event.is_null() && {
+        // SAFETY: The native sender keeps the event name alive throughout post.
+        let name = unsafe { CStr::from_ptr(event) };
+        let names = event_names(plugin);
+        names.contains(&name) || (!names.is_empty() && name == c"island.devices.classic_ready")
+    };
     if named && payload.is_null() && len == 0 {
         0
     } else {
@@ -206,6 +217,9 @@ fn watch_survives_collection_until_cancel_and_balances_watchdog_calls() -> Resul
         invalid("\xff", "utf-8")
         invalid("\xc3\x28", "utf-8")
         assert(not pcall(devices.list, "false"))
+        assert(not pcall(devices.list, true, "false"))
+        assert(not pcall(devices.list, true, false, "false"))
+        assert(next(devices.poll_cases()) == nil)
     "#,
     )
     .exec()?;
@@ -276,18 +290,31 @@ fn watch_survives_collection_until_cancel_and_balances_watchdog_calls() -> Resul
 
 #[test]
 fn cold_battery_refresh_and_receipts_never_wait_for_enumeration() -> Result {
+    // 其他用例会同时加载 DLL 并初始化进程级 COM，冷启动须在全新进程中计时。
+    let root = Files::in_temp("Island devices cold")?;
+    if !appdata::isolated(&root.dir)? {
+        return Ok(());
+    }
     let files = module_files()?;
     let lua = mock_vm(&files, &API, BATTERY)?;
     lua.load(CHECK_ROWS).exec()?;
     lua.load("devices = require 'island.devices'").exec()?;
     // 不创建 watch，趁第一轮枚举未完成再次请求并读取缓存；不能走同步枚举或看门狗豁免。
     let start = Instant::now();
-    lua.load("for i=1,3 do check_rows(assert(devices.list(true)), false); check_rows(assert(devices.list()), false) end").exec()?;
-    assert!(start.elapsed() < Duration::from_millis(300));
+    lua.load("for i=1,3 do check_rows(assert(devices.list(true, i == 2, i < 3)), false); check_rows(assert(devices.list()), false) end").exec()?;
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "cold refresh {elapsed:?}"
+    );
     assert_eq!(busy_pairs(BATTERY, "cold background refresh"), 0);
     let start = Instant::now();
     drop(lua);
-    assert!(start.elapsed() < Duration::from_millis(500));
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "cold close {elapsed:?}"
+    );
     busy_pairs(BATTERY, "close while refreshing");
     assert!(!BAD_POST.load(Ordering::Relaxed));
     Ok(())
@@ -440,10 +467,11 @@ fn plugin_host_unloads_an_active_watch_and_releases_the_dll() -> Result {
         island.on("island.devices.battery", function()
             assert(devices.list())
             -- 在下一轮采集尚未结束时卸载，覆盖正在工作的电量线程。
-            assert(devices.list(true))
+            assert(devices.list(true, false, false))
             island.activity { id = "watch-ready" }
         end)
-        assert(devices.list(true))
+        assert(type(devices.poll_cases()) == "table")
+        assert(devices.list(true, false, true))
     "#,
         "watch-ready",
         Duration::from_secs(15),
