@@ -2,8 +2,8 @@
 ==IslandPlugin==
 @id          quota
 @name        AI 额度
-@description 查看 Codex、Claude Code、Antigravity、Kiro、豆包、TRAE、DeepSeek Harness 和 WorkBuddy 等平台的订阅、积分与余额，支持同平台多账号、额度预警和 Magpie 本机缓存
-@version     0.4.4
+@description 查看 Codex、Claude Code、Antigravity、Kiro、豆包、TRAE、DeepSeek Harness、WorkBuddy 和 Sub2API 等平台的订阅、积分与余额，支持同平台多账号、额度预警和 Magpie 本机缓存
+@version     0.4.5
 @author      NodeLane
 @api         1
 @min_host    0.4.16
@@ -53,6 +53,7 @@ local native = { "codex", "claude", "agy", "kiro", "trae", "workbuddy", "dsh" }
 local plans, wallet_ids
 local wallets = { "deepseek", "kimi", "stepfun", "mimo" }
 local sources = {
+    sub2api = { name = "Sub2API", direct = true, tint = aqua },
     mimoplan = { name = "MiMo 套餐", direct = true, tint = "#FF8537", logo = "mimo",
         url = "https://token-plan-cn.xiaomimimo.com/v1/platform/token_plan" },
     glm = { name = "GLM 套餐", direct = true, tint = "#507BFF",
@@ -315,7 +316,63 @@ local function trae_usage(id, body)
     return data
 end
 
+-- 用户指定站点只接受 HTTPS 根地址或 /v1。固定查询路径，不接受用户信息、查询串或片段。
+local function sub2api_url(site)
+    if type(site) ~= "string" or #site > 280 then return end
+    local root = site:gsub("/$", ""):gsub("/v1$", "")
+    local host, port = root:match("^https://([%w%.%-]+)(:?%d*)$")
+    if not host or #host > 253 or host:find("%.%.") or host:match("^%.") or host:match("%.$") then return end
+    for part in host:gmatch("[^.]+") do
+        if #part > 63 or part:match("^%-") or part:match("%-$") then return end
+    end
+    if port ~= "" then
+        local n = tonumber(port:match("^:(%d+)$") or "")
+        if not n or n < 1 or n > 65535 then return end
+        port = n == 443 and "" or ":" .. n
+    end
+    return "https://" .. host:lower() .. port .. "/v1/usage"
+end
+
+-- subscription 为共享套餐。usage.today、quota 和 rate_limits 属于单把 Key，不能替代套餐读数。
+local function sub2api_plan(body)
+    if body.error or body.success == false then return nil, "查询失败" end
+    if body.isValid == false then return nil, "密钥无效" end
+    if body.mode == "quota_limited" then return nil, "仅返回密钥限额" end
+    local sub, data, now = object(body.subscription), allowance(), os.time()
+    local expiry = epoch(sub.expires_at)
+    if sub.expires_at and not expiry then return nil, "订阅到期时间无效" end
+    if expiry and expiry <= now then return nil, "订阅已到期" end
+    local function period(key, label)
+        local limit = number(sub[key .. "_limit_usd"])
+        local used = number(sub[key .. "_usage_usd"])
+        if not limit or limit <= 0 or not used or used < 0 then return end
+        local left = math.max(0, limit - used)
+        local reset = epoch(sub[key .. "_reset_at"])
+        if not reset and key == "weekly" then
+            local start = epoch(sub.weekly_window_start)
+            if start and start > now then return end
+            if start then reset = start + 7 * 86400 end
+        end
+        if reset and reset <= now then return end
+        if reset and expiry and reset >= expiry then reset = nil end
+        append(data, { label = label .. "限额", left = left / limit, reset = reset,
+            expires = not reset and expiry or nil,
+            amount = label .. "余 " .. money(left, "USD") .. " / " .. money(limit, "USD") })
+    end
+    period("daily", "日")
+    period("weekly", "周")
+    period("monthly", "月")
+    if not data.low then return nil, "未返回有效订阅额度" end
+    -- 三个周期都有效时保留日环，第二圈显示周、月中剩余比例更低的周期。
+    local monthly = data.windows[3]
+    if monthly and monthly.left < data.main[2].left then data.main[2] = monthly end
+    data.note, data.plan = data.low.amount, plan_name(body.planName)
+    if expiry then data.expiry = os.date("%Y-%m-%d %H:%M", expiry) end
+    return data
+end
+
 local function direct_plan(id, body)
+    if id == "sub2api" then return sub2api_plan(body) end
     if id == "trae" or id == "traecn" or id == "traeintl" then return trae_usage(id, body) end
     local data = allowance()
     if id == "mimoplan" then
@@ -681,8 +738,17 @@ local function doubao_query(key, done)
     return function() if active then active() end end
 end
 
-local function request(id, key, done, login)
+local function request(id, key, done, login, site)
     if id == "doubao" then return doubao_query(key, done) end
+    local url = sources[id].url
+    if id == "sub2api" then
+        url = sub2api_url(site)
+        -- 凭据与用户保存时确认的地址一起存入同一槽。改配置或误用其他平台的槽都不能改投密钥。
+        if not url or type(key) ~= "string" or key:sub(1, #url + 1) ~= url .. "\n" then
+            return done(nil, "请核对站点并重新填写密钥")
+        end
+        key = key:sub(#url + 2)
+    end
     if type(key) == "string" and key:find("sessionid=", 1, true) then return done(nil, "请选择豆包") end
     if type(key) ~= "string" or not key:match("^[!-~]+$") then return done(nil, "请检查密钥") end
     local headers = { Authorization = "Bearer " .. key }
@@ -697,8 +763,8 @@ local function request(id, key, done, login)
     end
     if id == "codex" then headers["ChatGPT-Account-Id"] = login.account end
     if id == "claude" then headers["anthropic-beta"] = "oauth-2025-04-20" end
-    -- 密钥只发给选中平台的固定官方地址，不跟随跳转，也不回显服务端错误正文。
-    return json_call(sources[id].url, headers, method, body, function(data, err, status)
+    -- 不跟随跳转，也不回显服务端错误正文。
+    return json_call(url, headers, method, body, function(data, err, status)
         if not data then
             if not login and (status == 401 or status == 403) then err = "密钥无效" end
             return done(nil, err, status)
@@ -1084,7 +1150,7 @@ local function query(id, account, done, allow_cli)
         if type(slot) ~= "string" or slot:match("^workbuddy%.") or slot:match("^magpie%.") then
             return done(nil, "请检查密钥")
         end
-        return request(account.platform, secret(slot), done)
+        return request(account.platform, secret(slot), done, nil, account.site)
     elseif sources[id].env then
         local key = os.getenv(sources[id].env)
         if not key or key == "" then return done(nil, "missing") end
@@ -1172,7 +1238,7 @@ end
 -- 同品牌的按量钱包和编程套餐可能是两份额度，区服明确时也只互斥对应区服。
 local equivalent = { agy = "agy", codex = "codex", claude = "claude", kiro = "kiro", workbuddy = "workbuddy",
     deepseek = "deepseek", mimo = "mimoplan", minimax = "minimax", stepfun = "stepfun", glm = "glm", doubao = "doubao" }
-local direct = { "mimoplan", "glm", "minimax", "traecn", "traeintl", "doubao" }
+local direct = { "mimoplan", "glm", "minimax", "traecn", "traeintl", "doubao", "sub2api" }
 local function muted(settings, provider)
     for _, name in ipairs(object(settings.muted)) do if name == provider then return true end end
 end
@@ -1253,7 +1319,7 @@ local function logo(id, size, key)
     local icon = sources[id].logo or id
     local cache = icon .. ":" .. size .. ":" .. (key or "")
     if not logos[cache] then
-        local file = "quota.store/logos/" .. icon .. ".png"
+        local file = icon == "sub2api" and "quota.store/icon.png" or "quota.store/logos/" .. icon .. ".png"
         logos[cache] = ui.image(file, {
             key = key, fit = "contain", size = size, corner = 0, fallback = "quota.store/icon.png",
         })
@@ -1558,7 +1624,8 @@ local function detail(row, s)
         for i = start, math.min(start + 2, #data.windows) do
             local w = data.windows[i]
             local name = w.model and w.model .. " · " .. w.label or w.label
-            local value = w.points and string.format("%g 积分 · %s", w.points, percent(w)) or percent(w)
+            local value = w.amount and w.amount .. " · " .. percent(w)
+                or w.points and string.format("%g 积分 · %s", w.points, percent(w)) or percent(w)
             local reset = w.reset and os.date("%m/%d %H:%M", w.reset) .. " 重置"
                 or w.expires and os.date("%m/%d %H:%M", w.expires) .. " 到期" or w.unknown or "重置时间未知"
             lines[#lines + 1] = ui.hstack { spacing = 8,
@@ -1926,7 +1993,8 @@ refresh = function(auto)
     local function save(id, data, err, environment)
         if err == "missing" then return end
         if not data then err = err or "暂无读数" end
-        if err and rows[id] and err ~= "重置后未读取" and (not data or not data.low and not data.balance) then
+        if err and rows[id] and err ~= "重置后未读取" and sources[id].platform ~= "sub2api"
+            and (not data or not data.low and not data.balance) then
             data = rows[id].data or data
         end
         if not data and (sources[id].cache or sources[id].direct or id == "kiro") then data = allowance() end
@@ -2022,13 +2090,23 @@ local accounts = f.entities {
             -- 已保存的密钥绑定原平台，防止改选平台后把旧密钥发到别处。
             f.select("platform", "平台", { options = choices, default = "deepseek",
                 disabled_when = function(v) return v.key ~= nil end }),
+            f.text("site", "Sub2API 站点（仅填写可信的 HTTPS 地址）", {
+                visible_when = { platform = "sub2api" }, required = true,
+                disabled_when = function(v) return v.key ~= nil end,
+                placeholder = "https://api.example.com 或 https://api.example.com/v1" }),
             f.secret("key", "API Key、TRAE 令牌或豆包 Cookie", { required = true,
                 placeholder = "豆包可粘贴整段 Cookie（含 sessionid=…），其他平台填密钥或令牌" }),
             f.text("alias", "账号备注（选填）", { placeholder = "例如：工作、个人；同平台留空自动编号" }),
         },
         validate = function(v)
+            if v.platform == "sub2api" and not sub2api_url(v.site) then
+                return { site = "请填写 HTTPS 站点根地址或 /v1 地址" }
+            end
             for _, a in ipairs(island.settings.wallets) do
                 if a.id == v.id and a.platform ~= v.platform then return "请单独添加新平台" end
+                if a.id == v.id and v.platform == "sub2api" and a.site ~= v.site then
+                    return "更换站点请添加新账号"
+                end
             end
             if v.alias ~= "" and not plan_name(v.alias) then return "请填写有效备注（最多 48 字节）" end
         end,
@@ -3391,6 +3469,16 @@ island.preferences { mount = function(ctx)
     ctx.config.commit = function(draft)
         local before = ctx.settings.wallets
         for _, a in ipairs(object(draft.settings.wallets)) do
+            if a.platform == "sub2api" then
+                local key = draft.secrets and draft.secrets[a.key]
+                if key then
+                    local url = sub2api_url(a.site)
+                    if not url or not key:match("^[!-~]+$") then error("请检查站点和密钥", 0) end
+                    draft.secrets[a.key] = url .. "\n" .. key
+                end
+            else
+                a.site = nil
+            end
             if object(sources[a.platform]).direct then
                 local existing = false
                 for _, old in ipairs(before) do if a.id == old.id then existing = true end end

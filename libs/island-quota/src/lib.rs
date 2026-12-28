@@ -627,6 +627,7 @@ fn valid_page(key: &str) -> bool {
             | "mimoplan"
             | "glm"
             | "minimax"
+            | "sub2api"
     )
 }
 
@@ -928,6 +929,13 @@ extern "C-unwind" fn luaopen_island_quota(lua: Lua) -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sub2api_page_stores_only_the_platform() {
+        assert!(valid_page("sub2api"));
+        assert!(!valid_page("https://relay.example"));
+        assert!(!valid_page("api-example"));
+    }
 
     #[test]
     fn dsh_only_accepts_a_single_public_grant() {

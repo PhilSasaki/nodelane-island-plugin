@@ -5,6 +5,9 @@ mod activity;
 mod appdata;
 #[path = "common/cdylib.rs"]
 mod cdylib;
+#[allow(dead_code, reason = "仅复用表单按钮和输入动作")]
+#[path = "common/forms.rs"]
+mod forms;
 #[path = "common/prefs.rs"]
 mod prefs;
 #[path = "common/preview.rs"]
@@ -106,6 +109,8 @@ os.getenv = function(k) if k == "MIMO_API_KEY" then return "mimo" end end
 island.secrets.has = function() return true end
 local saved = {}
 island.secrets.get = function(slot)
+    if slot == "forms.relay" then return "https://relay.example/v1/usage\nrelay" end
+    if slot == "forms.second" then return "https://other.example:8443/v1/usage\nsecond" end
     if slot == "member" or slot == "free" then return "sessionid=" .. slot end
     if slot:match("^workbuddy%.") then return saved[slot] end
     if slot:match("^magpie%.") then return slot:sub(8) end
@@ -124,6 +129,8 @@ end
 island.secrets.delete = function(slot) saved[slot] = nil end
 local wb = "https://www.workbuddy.cn"
 local expected = {
+    ["https://relay.example/v1/usage"] = "relay",
+    ["https://other.example:8443/v1/usage"] = "second",
     ["https://www.doubao.com/alice/commerce/sale/subscription/quota/summary/?aid=1044603"] = "doubao",
     ["https://www.doubao.com/alice/commerce/sale/subscription/overview?aid=1044603"] = "grants",
     ["https://www.doubao.com/alice/commerce/sale/subscription/quota_balance/detail/?aid=1044603"] = "detail",
@@ -309,6 +316,30 @@ island.on("step", function(mode)
         assert(not next(pending))
     elseif mode == "logged_out" then
         assert(not next(saved) and not next(pending) and not wb_timer)
+    elseif mode == "sub2api" then
+        pending.relay({status=200,body=[[{"mode":"unrestricted","planName":"Team","remaining":0,
+            "usage":{"today":{"actual_cost":0}},"subscription":{"weekly_usage_usd":37.5,
+            "weekly_limit_usd":150,"weekly_window_start":"2027-01-11T08:00:00Z","expires_at":"2027-01-15T08:00:00Z"}}]]})
+        pending.second({status=200,body=[[{"subscription":{
+            "daily_usage_usd":0,"daily_limit_usd":5,"weekly_limit_usd":10,"weekly_usage_usd":2,
+            "monthly_limit_usd":40,"monthly_usage_usd":45}}]]})
+        assert(not next(pending))
+    elseif mode == "sub2api_key" then
+        pending.relay({status=200,body=[[{"mode":"quota_limited","quota":{"remaining":12,"limit":20}}]]})
+        assert(not next(pending))
+    elseif mode == "sub2api_failure" then
+        pending.relay({status=200,body=[[{"mode":"unrestricted","balance":42,"remaining":42}]]})
+        pending.second({status=401,body="private error body"})
+        assert(not next(pending))
+    elseif mode == "sub2api_timeout" then
+        pending.relay(nil, "timeout")
+        pending.second(nil, "timeout")
+        assert(not next(pending))
+    elseif mode == "sub2api_week" then
+        pending.relay({status=200,body=[[{"subscription":{
+            "weekly_usage_usd":15,"weekly_limit_usd":50,"weekly_window_start":"2027-01-11T08:00:00Z"}}]]})
+        pending.second({status=200,body=[[{"subscription":{"daily_limit_usd":5}}]]})
+        assert(not next(pending))
     elseif mode == "domestic" then
         pending["tp-test"]({status=200, body=[[{"object":"token_plan","quota":{"total_credits":200,"remaining_credits":130},"period":{"end_at":"2027-02-15 08:00:00"}}]]})
         pending.glm({status=200, body=[[{"data":{"limits":[{"type":"TOKENS_LIMIT","percentage":26}]}}]]})
@@ -417,6 +448,7 @@ return { request_async = function(opts, callback)
     if id == "traecn" and opts.headers.Authorization == "Cloud-IDE-JWT trae-token" then id = "trae" end
     assert(id and not opts.follow_redirects)
     local auth = opts.headers.Authorization
+    if id == "relay" or id == "second" then assert((opts.method or "GET") == "GET" and not opts.body) end
     if id == "doubao" or id == "grants" or id == "detail" then
         assert(not auth and opts.method == "POST" and opts.headers["Content-Type"] == "application/json")
         assert(opts.body == (id == "grants" and '{"product_line":""}' or '{"product_line":"membership"}'))
@@ -1318,6 +1350,125 @@ fn first_open_discovers_accounts_and_can_enable_readable_ones_together() {
     assert!(linked.iter().all(|a| a["enabled"].as_bool() == Some(true)));
     assert_eq!(draft.secrets.len(), 4);
     assert!(!draft.settings.to_string().contains("private-"));
+    drop(session);
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+}
+
+#[test]
+fn sub2api_keeps_origins_separate_and_uses_only_subscription_windows() {
+    let (_guard, f) = fixture(
+        r#"
+codex=false
+claude=false
+agy=false
+environment=false
+wallets=[
+  {id="a", platform="sub2api", site="https://relay.example/v1/", key="forms.relay", enabled=true},
+  {id="b", platform="sub2api", site="https://other.example:8443", key="forms.second", enabled=true}
+]
+"#,
+    );
+    let mut host = f.start();
+    present(&host, Some(Presentation::Expanded));
+    let v = view_after(&host, "sub2api");
+    for label in [
+        "周余 $112.50 / $150.00",
+        "75%",
+        "到期",
+        "100%",
+        "月限额",
+        "0%",
+    ] {
+        assert!(has(&v, label), "缺少 {label}");
+    }
+    assert_eq!(rings(&v, None), 3);
+    assert!(!has(&v, "后重置"));
+    click(&host, &v, "刷新额度与余额");
+    let v = view_after(&host, "sub2api_failure");
+    assert!(has(&v, "未返回有效订阅额度") && has(&v, "密钥无效"));
+    assert!(!has(&v, "private") && !has(&v, "$112.50"));
+    assert_eq!(rings(&v, None), 0);
+    click(&host, &v, "刷新额度与余额");
+    let v = view_after(&host, "sub2api_timeout");
+    assert!(has(&v, "查询超时"));
+    click(&host, &v, "刷新额度与余额");
+    let v = view_after(&host, "sub2api_week");
+    assert!(has(&v, "70%") && has(&v, "3天 01:00 后重置"));
+    assert_eq!(rings(&v, None), 1);
+    click(&host, &v, "刷新额度与余额");
+    let v = view_after(&host, "sub2api");
+    assert_eq!(rings(&v, None), 3);
+    click(&host, &v, "查看 Sub2API #2 详情");
+    let detail = view_after(&host, "sync");
+    for label in ["日余 $5.00", "周余 $8.00", "月余 $0.00"] {
+        assert!(has(&detail, label), "缺少 {label}");
+    }
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+}
+
+#[test]
+fn sub2api_rejects_retargeted_keys_and_key_only_limits() {
+    let (_guard, f) = fixture(
+        r#"
+codex=false
+claude=false
+agy=false
+environment=false
+wallets=[
+  {id="a", platform="sub2api", site="https://relay.example", key="forms.relay", enabled=true},
+  {id="b", platform="sub2api", site="https://relay.example", key="forms.second", enabled=true}
+]
+"#,
+    );
+    let mut host = f.start();
+    present(&host, Some(Presentation::Expanded));
+    let v = view_after(&host, "sub2api_key");
+    assert!(has(&v, "仅返回密钥限额") && has(&v, "请核对站点"));
+    assert_eq!(rings(&v, None), 0);
+    assert_eq!(host.unload("quota"), UnloadResult::Exited);
+}
+
+#[test]
+fn sub2api_form_binds_the_key_to_a_validated_site() {
+    let (_guard, f) = fixture("automatic=false");
+    let (mut host, rx) = f.start_with_drafts();
+    let session = host.router().open_preferences("quota").unwrap().unwrap();
+    forms::press(&session, &page(&session), "添加账号");
+    let site = "Sub2API 站点（仅填写可信的 HTTPS 地址）";
+    let mut edit = page(&session);
+    assert!(forms::input(forms::rows(&edit), site).is_none());
+    for (label, value) in [
+        ("平台", "sub2api"),
+        ("API Key、TRAE 令牌或豆包 Cookie", "mock-value"),
+        (site, "https://user@relay.example"),
+    ] {
+        edit = forms::change(
+            &session,
+            forms::rows(&edit),
+            label,
+            SettingValue::String(value.into()),
+        );
+    }
+    forms::press(&session, &edit, "保存");
+    let invalid = page(&session);
+    assert!(invalid.subview.is_some() && rx.try_recv().is_err());
+    let valid = forms::change(
+        &session,
+        forms::rows(&invalid),
+        site,
+        SettingValue::String("https://Relay.example:443/v1/".into()),
+    );
+    assert!(!format!("{valid:?}").contains("mock-value"));
+    forms::press(&session, &valid, "保存");
+    assert!(page(&session).subview.is_none());
+    let draft = rx.try_recv().unwrap();
+    let v = &draft.settings["wallets"][0];
+    assert_eq!(v["enabled"].as_bool(), Some(false));
+    assert!(!draft.settings.to_string().contains("mock-value"));
+    assert_eq!(
+        draft.secrets[v["key"].as_str().unwrap()].as_deref(),
+        Some(b"https://relay.example/v1/usage\nmock-value".as_slice())
+    );
     drop(session);
     assert_eq!(host.unload("quota"), UnloadResult::Exited);
 }
