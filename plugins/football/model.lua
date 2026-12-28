@@ -26,12 +26,13 @@ end
 local function annotate(s, m, teams)
     local r, cfg = s.records[m.id] or {}, s.settings
     local followed = teams[m.home] or teams[m.away] or false
-    -- 临时浏览其他联赛不能扩大「整个联赛」的预约范围。
+    -- 浏览或关注多个赛事不扩大「默认赛事全部比赛」的预约范围。
     m.booked = (cfg.auto == "all" and m.code == cfg.league) or (cfg.auto == "teams" and followed)
     if r.book ~= nil then m.booked = r.book end
     m.hidden = cfg.hide or s.unreadable
     if r.hide ~= nil then m.hidden = r.hide end
-    m.mine = followed or m.booked
+    m.followed, m.star = followed, r.star
+    m.mine = followed or r.star == true
     m.live = m.phase == "live" or m.phase == "half"
     m.stale = m.live and s.now - m.synced >= 120
     m.waiting = m.phase == "pre" and m.at <= s.now
@@ -41,12 +42,19 @@ end
 
 local function reminders(s, m, alerts, groups)
     local r = s.records[m.id] or {}
-    if not m.booked then
+    -- 赛况事件只消费一次；防剧透期间不缓存待补发的进球。
+    if m.event then
+        if m.mine and not m.hidden and s.settings[m.event] then
+            alerts[#alerts + 1] = { channel = m.event, game = m }
+        end
+        m.event = nil
+    end
+    if not (m.booked or m.mine) then
         if r.plan then M.edit(s, m, "plan", nil) end
         return
     end
     if not m.bookable and m.phase ~= "cancelled" then return end
-    -- 已预约比赛的时间或状态变更才通知；首次获取、比分修正不会触发。
+    -- 跟队和加星也接收改期，但只有预约才计算开球提醒。
     local plan = m.phase == "pre" and tostring(m.at) or m.phase
     local changed = r.plan and r.plan ~= plan
     if r.plan ~= plan then
@@ -78,40 +86,37 @@ local function rank(m, now)
 end
 
 function M.update(s, now, notify)
-    local teams, alerts, groups = {}, {}, {}
+    local teams, competitions, alerts, groups = {}, {}, {}, {}
     for _, id in ipairs(s.settings.teams) do teams[id] = true end
-    s.now, s.rows, s.active = now, {}, false
-    local filtered = next(teams) ~= nil
+    for _, code in ipairs(s.settings.competitions) do competitions[code] = true end
+    if not next(competitions) then competitions[s.settings.league] = true end
+    s.now, s.rows, s.liveCount = now, {}, 0
+    local current, best, broadcast, priority = nil, math.huge, nil, math.huge
     for _, m in ipairs(s.games) do
         annotate(s, m, teams)
         if notify then reminders(s, m, alerts, groups) end
-        if m.mine and (m.live or m.bookable or m.ended) then filtered = true end
-    end
-    local current, best = nil, math.huge
-    for _, m in ipairs(s.games) do
         local order = rank(m, now)
-        local recent, soon = order == 2, order == 3 and m.at <= now + 900
-        local primary = m.code == s.settings.league
-        if (primary and m.live and not filtered) or (m.mine and (m.live or recent or soon)) then s.active = true end
-        -- 收起后优先跟队；展开手选联赛时，即便其他联赛有直播也不抢走焦点。
-        local visible = s.filter == m.code or (s.filter == "mine" and m.mine)
-            or (not s.filter and (primary or m.mine or m.id == s.pick))
-        -- 同时开球按稳定顺序展示，其他场次的进球不会抢走手选场次。
-        local priority = order
-        if not m.mine and filtered then priority = order + 5 end
-        if m.id == s.pick then priority = 0 end
-        if visible and (priority < best or (priority == best and order == 5)) then
-            current, best = m, priority
+        -- 胶囊只跟随关注场次；临时看另一场详情不改变正在播报的比赛。
+        local tracking = m.mine and (order <= 2 or (order == 3 and m.at <= now + 900))
+        local weight = tracking and m.id == s.pin and 0 or order
+        if tracking then
+            if m.live then s.liveCount = s.liveCount + 1 end
+            if weight < priority then broadcast, priority = m, weight end
         end
-    end
-    s.current, s.index = current, nil
-    s.code = current and current.code or (s.filter ~= "mine" and s.filter) or s.settings.league
-    for _, m in ipairs(s.games) do
-        if (s.filter == "mine" and m.mine) or (s.filter ~= "mine" and m.code == s.code) then
+        m.visible = s.filter == m.code or (s.filter == "mine" and m.mine)
+            or (not s.filter and (competitions[m.code] or m.mine))
+        if m.visible then
             s.rows[#s.rows + 1] = m
-            if m == current then s.index = #s.rows end
+            -- 从胶囊展开时首先定位播报场次，普通直播不能挤掉即将开球的主队。
+            local focus = tracking and weight or order + 3
+            if m.id == s.pick then focus = -1 end
+            if focus < best or (focus == best and order == 5) then
+                current, best, s.index = m, focus, #s.rows
+            end
         end
     end
+    s.current, s.broadcast, s.active = current, broadcast, broadcast ~= nil
+    s.code = current and current.code or (s.filter ~= "mine" and s.filter) or s.settings.league
     return alerts
 end
 
@@ -126,8 +131,16 @@ function M.merge(s, code, batches)
     for _, batch in pairs(batches) do
         for id, m in pairs(batch) do
             local previous = old[id]
-            if m.phase == "over" and previous then
-                m.ended = previous.live and m.synced or previous.ended
+            if previous then
+                if m.phase == "over" then m.ended = previous.live and m.synced or previous.ended end
+                -- 以连续两次实况为准，初次加载、断线恢复、比分下调均静默。
+                if previous.live and m.synced - previous.synced < 120 then
+                    if m.phase == "over" then m.event = "final"
+                    elseif m.phase == "half" and previous.phase ~= "half" then m.event = "half"
+                    elseif m.phase == "live" and m.goals and previous.goals and m.goals > previous.goals then
+                        m.event = "goal"
+                    end
+                end
             end
             games[id] = m
         end

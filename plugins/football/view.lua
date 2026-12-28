@@ -1,4 +1,5 @@
 local ui, leagues = island.ui, require "league"
+local teams = leagues.teams
 local C = ui.color
 local blue, green, amber, gray = C.adaptive("#92CBFF"), C.adaptive("#62F2BD"), C.warning, C.text.secondary
 local home_seed, away_seed = "#65EAC4", "#C4A6FF"
@@ -41,8 +42,8 @@ local function icon(name, color, key)
     return ui.symbol(name, { color = color, size = 15, key = key })
 end
 
-local function pair(league, m)
-    return league.teams[m.home][1] .. " vs " .. league.teams[m.away][1]
+local function pair(m)
+    return teams[m.home][1] .. " vs " .. teams[m.away][1]
 end
 
 -- 所有布局和读屏名称共用遮罩后的读数，不把真实比分藏在透明图层里。
@@ -57,6 +58,10 @@ local function reading(m, now)
         return os.date("%H:%M", m.at), m.waiting and "等待开球" or day(m.at, now), blue, notice
     end
     local progress = status[m.phase] or m.minute or "进行中"
+    if not m.hidden and (m.live or m.phase == "over") then
+        if m.period == 5 then progress = m.live and "点球大战" or "点球完场"
+        elseif m.period == 3 or m.period == 4 then progress = m.live and "加时 " .. progress or "加时完场" end
+    end
     local color = m.live and green or gray
     if m.stale then
         progress, color = math.floor((now - m.synced) / 60) .. " 分钟前", amber
@@ -65,34 +70,42 @@ local function reading(m, now)
     return m.hidden and "已隐藏" or m.score or "—", progress, color
 end
 
--- 这四枚队徽只有白色和透明度，垫固定深色底，浅色背景上也能看清原图。
-local white_crests = { ["111"] = true, ["364"] = true, ["367"] = true, ["393"] = true }
+-- 纯白队徽垫固定深色底，浅色背景上也能看清原图。
+local white_crests = { ["111"] = true, ["318"] = true, ["364"] = true, ["367"] = true, ["393"] = true }
 local crest_bg = C.fixed("#25364A")
--- 同队跨场复用解码结果，未随包收录的升班马暂用足球图标。
-local crests = {}
-local function crest(id, size)
-    local badge = crests[id]
-    if not badge then
-        local ok, image = pcall(ui.image_source, "football.store/crests/" .. id .. ".png")
-        badge = { source = ok and image or ui.image_source("football.store/icon.png"), white = ok and white_crests[id] }
-        crests[id] = badge
-    end
+local football = ui.image_source("football.store/icon.png")
+local function crest(s, id, size)
+    local badge = s.crests and s.crests[id]
+    local white = badge and white_crests[id]
     size = size or 23
-    local image = ui.image(badge.source, { size = badge.white and size - 4 or size, fit = "contain", corner = 0 })
-    if not badge.white then return image end
+    local image = ui.image(badge or football, { size = white and size - 4 or size, fit = "contain", corner = 0 })
+    if not white then return image end
     return ui.zstack { ui.canvas(size, size, function(g)
         g:rect(0, 0, size, size, { color = crest_bg, corner = size / 5 })
     end), image }
 end
 
-local function compact(m, home, away, value, progress, color)
-    -- 横排、竖排和精简态的可见图元都要在展开卡上有同 Key 的落点，宿主才会迁移并收起锚点。
-    local key = m.id .. ":"
+local function marker(m, color)
     local concealed = m.hidden and not m.bookable and m.phase ~= "cancelled"
     local symbol = concealed and "Lock" or m.stale and "Warning" or m.live and "⚽"
         or m.phase == "over" and "Check" or "Clock"
     -- Windows 系统图标字体没有足球字形，走文本的字体回退。
-    local mark = symbol == "⚽" and text(symbol, color, "caption", key .. "mark") or icon(symbol, color, key .. "mark")
+    local key = m.id .. ":mark"
+    return symbol == "⚽" and text(symbol, color, "caption", key) or icon(symbol, color, key), concealed
+end
+
+local function compact(s)
+    local m = s.broadcast
+    if not m then
+        local mark = icon("Calendar", mint)
+        return { leading = mark, trailing = text("足球赛程") }, mark
+    end
+    -- 横排、竖排和精简态共用展开卡的 Key，浏览其他场次时仍保留播报对象。
+    local key, home, away = m.id .. ":", teams[m.home], teams[m.away]
+    local value, progress, color = reading(m, s.now)
+    local mark, concealed = marker(m, color)
+    if m.penalties and not m.hidden then progress = "点球 " .. m.penalties end
+    if m.live and s.liveCount > 1 then progress = progress .. " +" .. (s.liveCount - 1) end
     local vs = concealed or m.bookable or m.phase == "cancelled"
     local center = vs and "vs" or value
     local centerKey = key .. (vs and "separator" or "value")
@@ -119,14 +132,14 @@ end
 
 local function row(s, m, actions)
     local league = leagues[m.code]
-    local home, away = league.teams[m.home], league.teams[m.away]
+    local home, away = teams[m.home], teams[m.away]
     local value, progress, color, notice = reading(m, s.now)
     local selected = m == s.current
     local tint = selected and mint or nil
     local content = ui.hstack { spacing = 7, padding = { 8, 0 },
-        ui.hstack { frame = { w = "fill" }, ui.spacer(), text(home[2], tint) },
-        crest(m.home), ui.zstack { frame = { w = 62 }, text(value, color, "metric") }, crest(m.away),
-        ui.hstack { frame = { w = "fill" }, text(away[2], tint), ui.spacer() } }
+        ui.hstack { frame = { w = "fill" }, ui.spacer(), ui.text(home[2], { color = tint, scroll = { speed = 18 } }) },
+        crest(s, m.home), ui.zstack { frame = { w = 62 }, text(value, color, "metric") }, crest(s, m.away),
+        ui.hstack { frame = { w = "fill" }, ui.text(away[2], { color = tint, scroll = { speed = 18 } }), ui.spacer() } }
     local name = home[2] .. "对" .. away[2]
     local action
     if m.bookable then
@@ -146,13 +159,23 @@ local function row(s, m, actions)
         key = "match:" .. m.id, accessible_name = label, frame = { w = "fill", h = 36, min_h = 30 },
         style = "plain", selected = selected })
     local left = text(state, m.live and color or gray, "caption")
-    if s.filter == "mine" then left = ui.vstack { text(league.name, gray, "caption"), left } end
-    return ui.hstack { spacing = 6, ui.zstack { frame = { w = 46 }, left }, match, action }
+    if not s.filter or s.filter == "mine" then left = ui.vstack { text(league.name, gray, "caption"), left } end
+    local star
+    if m.bookable or m.live or m.star then
+        local label = (m.star and "取消加星" or "加星") .. name .. (m.followed and "（已跟队）" or "")
+        star = text(m.star and "★" or "☆", (m.star or m.followed) and amber or gray, m.followed and "label" or "title")
+        if m.followed then star = ui.vstack { star, text("跟队", mint, "caption") } end
+        star = ui.button(star, function() actions.star(m) end, { plain = true, accessible_name = label,
+            key = "star:" .. m.id, frame = { w = 36, h = 36 } })
+    else
+        star = ui.zstack { frame = { w = 36 }, text(m.followed and "跟队" or "", mint, "caption") }
+    end
+    return ui.hstack { spacing = 5, star, ui.zstack { frame = { w = 58 }, left }, match, action }
 end
 
 -- 标题和行分别占 22、40 DIP。按本地日期整组排入，避免跨周的稀疏赛程撑高窗口。
-local function paginate(s)
-    local pages, selected, i = {}, 1, 1
+function M.paginate(s)
+    local pages, i = { height = 0 }, 1
     while i <= #s.rows do
         local first, height = i, 0
         while i <= #s.rows and i < first + 10 do
@@ -163,10 +186,11 @@ local function paginate(s)
             if last >= first + 10 or height + h > 466 then break end
             height, i = height + h, last + 1
         end
-        pages[#pages + 1] = { first, i - 1, height }
-        if s.index >= first and s.index < i then selected = #pages end
+        pages[#pages + 1] = { first, i - 1 }
+        pages.height = math.max(pages.height, height)
+        if s.index >= first and s.index < i then pages.selected = #pages end
     end
-    return pages, selected
+    return pages
 end
 
 local metrics = { { "possessionPct", "控球率" }, { "totalShots", "射门" },
@@ -201,6 +225,16 @@ local function form(value)
     return ui.hstack(items)
 end
 
+local function result(m)
+    local parts = {}
+    if m.aggregate then parts[#parts + 1] = "总比分 " .. m.aggregate end
+    if m.penalties then parts[#parts + 1] = "点球 " .. m.penalties end
+    if m.advance then
+        parts[#parts + 1] = teams[m.advance][1] .. (m.round == "决赛" and "夺冠" or "晋级")
+    end
+    return table.concat(parts, " · ")
+end
+
 local function detail(m)
     local panel = { spacing = 7 }
     local a, b = m.homeStats or m.homeRecord, m.awayStats or m.awayRecord
@@ -218,6 +252,8 @@ local function detail(m)
     end
     if m.hidden then
         line(icon("Lock", gray), text("防剧透已开启", gray, "caption"))
+    elseif m.aggregate or m.penalties or m.advance then
+        line(text(result(m), mint, "caption"))
     elseif a and b and a.form and b.form then
         line(form(a.form), text("近五场", gray, "caption"), form(b.form))
     elseif (m.homeGoals or "") ~= "" or (m.awayGoals or "") ~= "" then
@@ -250,50 +286,88 @@ local function fixtures(s, actions, first, last, page)
     return ui.vstack(rows)
 end
 
+local width = 640
+local function menu(s, actions)
+    local rows = { spacing = 6, frame = { w = "fill" },
+        ui.hstack { spacing = 10, frame = { h = 34 },
+            button(icon("ChevronLeft"), "返回赛程", "back", 36, function() actions.search(nil) end),
+            text("选择赛事", nil, "title"), ui.spacer(),
+            text("高亮为已关注赛事", gray, "caption"),
+            button(text("管理关注"), "管理关注赛事", "manage", 90, island.open_settings) } }
+    local following = {}
+    for _, code in ipairs(s.settings.competitions) do following[code] = true end
+    for _, group in ipairs(leagues.groups) do
+        local items = { spacing = 6, frame = { h = 32 },
+            ui.zstack { frame = { w = 64 }, text(group.name, gray, "caption") } }
+        for _, league in ipairs(group) do
+            local name = group.name .. league.name .. (league.title or "")
+            if name:find(s.query, 1, true) then
+                items[#items + 1] = button(text(league.name), league.name, "show:" .. league.code, 72,
+                    function() actions.filter(league.code) end, following[league.code] and mint or nil)
+            end
+        end
+        if #items > 1 then
+            items[#items + 1] = ui.spacer()
+            rows[#rows + 1] = ui.hstack(items)
+        end
+    end
+    if #rows == 1 then rows[2] = text("未找到匹配赛事", gray) end
+    rows[#rows + 1] = ui.spacer()
+    -- 宿主要求编辑框独占 bottom，分类和搜索结果放在上方固定区域。
+    return { size = { tier = "xl", w = width, h = 486 }, header_height = 390,
+        center = ui.vstack(rows), bottom = ui.text_editor(s.query, { key = "search", multiline = false,
+            placeholder = "搜索赛事或地区", on_change = actions.search, on_cancel = function() actions.search(nil) end }) }
+end
+
 local function schedule(s, actions)
-    local filter = s.filter or s.code
+    local filter = s.filter or "all"
     local height = s.minListHeight
     local tabs = { spacing = 5 }
     local function tab(key, label)
-        tabs[#tabs + 1] = button(text(label), label, "filter:" .. key,
-            "fill", function() actions.filter(key, height) end, filter == key and mint or nil)
+        tabs[#tabs + 1] = button(text(label), label, "filter:" .. (key or "all"),
+            "fill", function() actions.filter(key, height) end, s.filter == key and mint or nil)
     end
-    for _, league in ipairs(leagues) do tab(league.code, league.name) end
-    tab("mine", "我的")
+    tab(nil, "全部比赛")
+    tab("mine", "我的关注")
+    local shown = {}
+    local function shortcut(code)
+        if #tabs < 4 and not shown[code] then
+            tab(code, leagues[code].name)
+            shown[code] = true
+        end
+    end
+    for _, code in ipairs(s.settings.competitions) do
+        if leagues[code] and leagues[code].name then shortcut(code) end
+    end
+    shortcut(s.settings.league)
+    shortcut("eng.1")
+    shortcut("chn.1")
+    local other = s.filter and s.filter ~= "mine" and not shown[s.filter]
+    tabs[#tabs + 1] = button(text(other and leagues[s.filter].name or "更多赛事"), "更多赛事", "more", "fill",
+        function() actions.search("") end, other and mint or nil)
     if not s.current then return ui.hstack(tabs), nil, height end
 
-    -- 顶栏不参与翻页，切组时换 Key 让宿主重新定位。
-    local ranges, selected = paginate(s)
-    local count = math.ceil(#ranges / 4)
-    local group = math.min(count, s.group or math.ceil(selected / 4))
-    local start = (group - 1) * 4
-    local key = filter .. ":" .. group
-    local arrows = { spacing = 4, frame = { h = 30 } }
-    if group > 1 then
-        arrows[#arrows + 1] = button(icon("ChevronLeft"), "更早比赛", key .. ":prev", 30,
-            function() actions.group(group - 1) end)
+    -- 宿主最多预排八页。接近边缘时补页，绝对页码作 Key，滚动中保持原位和速度。
+    local ranges = s.ranges or M.paginate(s)
+    height = math.max(height or 0, ranges.height)
+    local page = s.page or ranges.selected
+    local start = math.max(1, math.min(page - 3, #ranges - 7))
+    local pages = { key = filter, initial_page = page - start + 1,
+        on_change = function(i, key)
+            actions.page(tonumber(key), (i <= 2 and start > 1) or (i >= 7 and start + 7 < #ranges))
+        end }
+    for i = start, math.min(start + 7, #ranges) do
+        local first, last = unpack(ranges[i])
+        pages[#pages + 1] = fixtures(s, actions, first, last, tostring(i))
     end
-    if count == 1 then arrows[1] = text(#s.rows .. " 场", gray, "caption") end
-    if group < count then
-        arrows[#arrows + 1] = button(icon("ChevronRight"), "更晚比赛", key .. ":next", 30,
-            function() actions.group(group + 1) end)
-    end
-    local pages = { key = key }
-    for i = start + 1, math.min(start + 4, #ranges) do
-        local first, last, h = unpack(ranges[i])
-        height = math.max(height or 0, h)
-        pages[#pages + 1] = fixtures(s, actions, first, last, key .. ":" .. i)
-    end
-    pages.initial_page = math.max(1, math.min(#pages, selected - start))
-    return ui.hstack(tabs), ui.pager(pages), height, ui.hstack(arrows)
+    return ui.hstack(tabs), ui.pager(pages), height
 end
 
-local width = 640
-local function background(h)
+local function background(h, pitch)
     return ui.canvas(width, h, function(g)
         g:rect(0, 0, width, h, { color = g:linear_gradient(0, 0, 0, 230,
             { {0, "#123C35"}, {0.65, "#0E2024"}, {1, "#090E15"} }) })
-        if h < 200 then return end
+        if not pitch then return end
         local line = { color = "#94EBD51B", width = 1 }
         g:line(320, 0, 320, 76, line)
         g:arc(320, 34, 41, 0, 360, line)
@@ -303,8 +377,15 @@ local function background(h)
 end
 
 function M.activity(s, actions)
+    local strip, mark = compact(s)
+    local card = { active = s.active, compact = strip, minimal = mark }
+    if s.query then
+        card.expanded = menu(s, actions)
+        card.expanded.background = background(card.expanded.size.h)
+        return card
+    end
     local m, feed = s.current, s.feed
-    local tabs, matches, height, arrows = schedule(s, actions)
+    local tabs, matches, height = schedule(s, actions)
     local stamp = feed.failed and "重试" or feed.last and os.date("%H:%M", feed.last) or "同步中"
     local refresh = button(s.saveFailed and text("记录异常", amber) or ui.hstack {
         spacing = 4, icon("Refresh"), text(stamp, feed.failed and amber or nil, "caption") },
@@ -320,11 +401,12 @@ function M.activity(s, actions)
     local headerHeight = height and 152 or 72
     local h = height and height + 208 or 112
     local expanded = { size = { tier = "xl", w = width, h = h },
-        header_height = headerHeight, background = background(h), bottom = matches }
+        header_height = headerHeight, background = background(h, m), bottom = matches }
+    card.expanded = expanded
     local league = leagues[s.code]
     if not m then
         local msg = feed.failed and "赛程获取失败" or not feed.last and "正在同步赛程"
-            or s.filter == "mine" and "暂无关注或预约比赛" or "等待赛程公布"
+            or s.filter == "mine" and "暂无关注比赛，选择球队或给比赛加星" or "等待赛程公布"
         local mark = icon(feed.failed and "Warning" or "Calendar", feed.failed and amber or mint, "empty:mark")
         -- 与有赛程时共用按钮基线；首次启动没有旧列表，仍用短卡。
         local function empty(info, controls)
@@ -337,15 +419,13 @@ function M.activity(s, actions)
         expanded.leading = empty(mark, refresh)
         expanded.center = empty(height and text(title, nil, "title") or message, tabs)
         expanded.trailing = empty(button(text("选队", mint), "选择关注球队", "choose", 64, island.open_settings), settings)
-        return { active = s.active, compact = { leading = mark, trailing = text(title .. " · " .. msg, nil, nil, "empty:msg") },
-            minimal = mark, expanded = expanded }
+        return card
     end
-    local home, away = league.teams[m.home], league.teams[m.away]
+    local home, away = teams[m.home], teams[m.away]
     local value, progress, color, notice = reading(m, s.now)
-    local strip, mark = compact(m, home, away, value, progress, color)
     local key = m.id .. ":"
     local function team(name, side)
-        return ui.zstack { frame = { w = "fill" }, text(name, nil, "title", key .. side) }
+        return ui.zstack { frame = { w = "fill" }, ui.text(name, { style = "title", key = key .. side, scroll = { speed = 18 } }) }
     end
     local when = dateLabel(m)
     if m.phase == "live" and not m.stale then
@@ -353,7 +433,8 @@ function M.activity(s, actions)
     elseif not m.bookable or m.waiting then
         when = when .. " · " .. progress
     end
-    local meta = { spacing = 5, mark, text(league.name, gray, "caption"),
+    local competition = league.name .. (m.round and " · " .. m.round or "") .. (m.leg and " · " .. m.leg or "")
+    local meta = { spacing = 5, marker(m, color), text(competition, gray, "caption"),
         text("·", gray, "caption", key .. "separator"), text(when, color, "caption", key .. "detail") }
     -- 长场馆名可以滚动，预约通知时间始终完整显示。
     if m.venue then
@@ -373,18 +454,25 @@ function M.activity(s, actions)
         hide = button(text(m.hidden and label or "隐藏比分", nil, "caption"), label, label .. m.id, 64,
             function() actions.hide(m, not m.hidden) end)
     end
-    expanded.leading = header(crest(m.home, 46), hide, refresh)
+    expanded.leading = header(crest(s, m.home, 46), hide, refresh)
     expanded.center = header(focus, detail(m), tabs)
-    expanded.trailing = header(crest(m.away, 46), arrows, settings)
-    return { active = s.active, compact = strip, minimal = mark, expanded = expanded }
+    expanded.trailing = header(crest(s, m.away, 46), text(#s.rows .. " 场", gray, "caption"), settings)
+    return card
 end
 
 function M.alert(league, a, now, actions)
     local m, change = a.game, a.channel == "change"
-    local color, name = change and amber or blue, pair(league, m)
+    local color, name = change and amber or blue, pair(m)
     local title, line = "即将开球", date(m.at) .. os.date(" %H:%M", m.at)
     local action
-    if change then
+    local event = ({ goal = "进球", half = "中场休息", final = "完场" })[a.channel]
+    if event then
+        title, color = event, mint
+        line = league.name .. " · " .. (m.score or "—")
+        if a.channel == "goal" and m.minute then line = line .. " · " .. m.minute end
+        local extra = result(m)
+        if a.channel == "final" and extra ~= "" then line = line .. " · " .. extra end
+    elseif change then
         local old = tonumber(a.old)
         if m.phase ~= "pre" then
             title, line = "赛程变更", m.phase == "cancelled" and "比赛已取消" or "开球" .. status[m.phase]
@@ -393,7 +481,7 @@ function M.alert(league, a, now, actions)
             line = date(old) == date(m.at) and date(m.at) .. os.date(" %H:%M", old) .. " → " .. os.date("%H:%M", m.at)
                 or os.date("%m/%d %H:%M", old) .. " → " .. os.date("%m/%d %H:%M", m.at)
         else title = "时间确认" end
-        if m.phase ~= "cancelled" then
+        if m.booked and m.phase ~= "cancelled" then
             action = button(text("取消预约"), "取消预约", "cancel", 78, function() actions.book(m, false) end)
         end
     else

@@ -13,16 +13,21 @@ mod support;
 
 use island_core::{
     DockPosition, Stage,
-    activity::{ActivitySnapshot, ActivityViews, HostCommand},
+    activity::{ActivitySnapshot, ActivityViews, HostCommand, Presentation},
     geometry::Viewport,
-    layout::{self, CompactKind, Layout, Monospace, Paint, TextMeasurer},
+    layout::{self, CompactKind, Identity, Layout, Monospace, NodeId, Paint, TextMeasurer},
     prefs::{PrefsInput, PrefsNode, SettingValue},
-    stage::{Gesture, Input, StageEvent},
+    stage::{Gesture, Input, NavigationKey, StageEvent},
     theme::palette::{Role, Usage},
     view::{CanvasBrush, CanvasOp, Color, Rect, TextStyle},
 };
 use island_script::{PluginEvent, PluginHost, PluginRouter, UnloadResult, discover};
-use std::{collections::HashMap, fs, sync::mpsc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    fs,
+    sync::mpsc,
+    time::Duration,
+};
 use support::Fixture;
 
 fn setup(settings: &str) -> Option<Fixture> {
@@ -32,12 +37,7 @@ fn setup(settings: &str) -> Option<Fixture> {
     }
     let dir = f.dir.join("plugins/football");
     fs::create_dir_all(dir.join("island")).unwrap();
-    let crests = dir.join("football.store/crests");
-    fs::create_dir_all(&crests).unwrap();
-    for file in fs::read_dir("../../plugins/football/assets/crests").unwrap() {
-        let file = file.unwrap();
-        fs::copy(file.path(), crests.join(file.file_name())).unwrap();
-    }
+    fs::create_dir_all(dir.join("football.store")).unwrap();
     fs::copy(
         "../../plugins/football/assets/icon.png",
         dir.join("football.store/icon.png"),
@@ -163,11 +163,15 @@ fn open(host: &PluginHost, s: &ActivitySnapshot, height: f32) -> (Stage<Monospac
     let mut stage = stage(host, s, DockPosition::TopCenter, height);
     let mut now = Duration::ZERO;
     stage.handle(Input::OpenActivity(s.id.clone(), false), now);
-    for _ in 0..20 {
-        now += Duration::from_millis(50);
-        stage.advance(0.05, now);
-    }
+    settle(&mut stage, &mut now);
     (stage, now)
+}
+
+fn settle(stage: &mut Stage<Monospace>, now: &mut Duration) {
+    for _ in 0..20 {
+        *now += Duration::from_millis(50);
+        stage.advance(0.05, *now);
+    }
 }
 
 #[track_caller]
@@ -209,7 +213,9 @@ fn step(host: &PluginHost, input: &str) -> Vec<HostCommand> {
     loop {
         match support::next(host) {
             HostCommand::Upsert(s) if &*s.id.id == "receipt" => return cmds,
-            HostCommand::Alert(a) if &*a.id.plugin == "host" => panic!("回调失败：{input}"),
+            HostCommand::Alert(a) if &*a.id.plugin == "host" => {
+                panic!("回调失败：{input} {}", expanded(&a.views))
+            }
             cmd => cmds.push(cmd),
         }
     }
@@ -241,7 +247,9 @@ fn booking_spoiler_mask_and_dedup_survive_reload() {
     click(&host, &pre, "提醒皇家马德里对巴塞罗那");
     let booked = snapshot(&step(&host, "read"), &[]);
     assert!(expanded(&booked.views).contains("已约"));
-    click(&host, &booked, "隐藏本场比分");
+    click(&host, &booked, "加星皇家马德里对巴塞罗那");
+    let starred = snapshot(&step(&host, "read"), &[]);
+    click(&host, &starred, "隐藏本场比分");
     let hidden = snapshot(&step(&host, "read"), &[]);
     assert!(expanded(&hidden.views).contains("揭晓本场"));
     let sent = step(&host, "tick 30");
@@ -283,17 +291,19 @@ fn booking_spoiler_mask_and_dedup_survive_reload() {
 
 #[test]
 fn resident_match_moves_and_custom_lead_replaces_default() {
-    let Some(f) =
-        setup("auto='all'\nlead=14\n[plugins.football.channels.scores]\nresident='always'")
-    else {
+    let Some(f) = setup(
+        "teams=['86']\nauto='all'\nlead=14\n[plugins.football.channels.scores]\nresident='always'",
+    ) else {
         return;
     };
     let mut host = f.start();
     let pre = snapshot(&step(&host, "feed pre"), &[]);
-    check_motion(&host, &pre);
+    assert!(!pre.active);
     preview::check(&host, "football", "kickoff", "还剩 14 分钟");
     // 还剩 15 分钟时胶囊按需激活，预约按自定义的 14 分钟提醒。
-    assert!(snapshot(&step(&host, "tick 30"), &[]).active);
+    let active = snapshot(&step(&host, "tick 30"), &[]);
+    assert!(active.active);
+    check_motion(&host, &active);
     step(&host, "tick 30");
     snapshot(&step(&host, "feed pre"), &[]);
     snapshot(&step(&host, "tick 30"), &["kickoff"]);
@@ -322,7 +332,7 @@ fn time_picker_reschedules_the_previous_day_across_new_year() {
     assert!(expanded(&booked.views).contains("12/31 21:00 通知"));
     let session = host.router().open_preferences("football").unwrap().unwrap();
     let page = prefs::page(&session);
-    let PrefsNode::Section { children, .. } = page.tabs[0].children[1].content() else {
+    let PrefsNode::Section { children, .. } = page.tabs[0].children[2].content() else {
         panic!("缺少提醒设置")
     };
     assert!(children.iter().any(
@@ -392,10 +402,8 @@ fn grouped_kickoff_changes_previews_and_settings() {
         page_top.expect("赛程未翻页") >= toolbar_bottom,
         "翻页盖住操作栏"
     );
-    assert_eq!(fixed, 10, "五大联赛、我的、切组、刷新、防剧透和设置应固定");
-    tap(&host, &mut stage, now, "更晚比赛");
-    let later = snapshot(&step(&host, "read"), &[]);
-    let v = &later.views;
+    assert_eq!(fixed, 8, "五个导航入口、刷新、防剧透和设置应固定");
+    let v = &first.views;
     let full = layout::expanded(v, v.expanded.size, 1280., &Monospace);
     // 每行的主客队徽分列在比分两侧，顶部另有两枚固定队徽。
     assert_eq!(
@@ -407,7 +415,7 @@ fn grouped_kickoff_changes_previews_and_settings() {
     );
     let rows: Vec<_> = full
         .buttons()
-        .filter(|p| p.page == Some(0) && p.rect.width > 270.)
+        .filter(|p| p.page == Some(1) && p.rect.width > 270.)
         .map(|p| p.rect)
         .collect();
     assert_eq!(rows.len(), 10);
@@ -417,7 +425,7 @@ fn grouped_kickoff_changes_previews_and_settings() {
             .primitives
             .iter()
             .filter(|p| {
-                p.page == Some(0)
+                p.page == Some(1)
                     && matches!(p.paint, Paint::Image(..))
                     && (p.rect.midpoint().y - row.midpoint().y).abs() < 1.
             })
@@ -428,7 +436,7 @@ fn grouped_kickoff_changes_previews_and_settings() {
     }
     assert!(rows.windows(2).all(|r| r[0].bottom() <= r[1].y));
     let fixed: Vec<_> = full.buttons().filter(|p| p.page.is_none()).collect();
-    assert_eq!(fixed.len(), 11, "中间组应同时显示两个切组箭头");
+    assert_eq!(fixed.len(), 8);
     for p in fixed {
         assert!(p.rect.bottom() < rows[0].y, "操作栏必须在赛程上方");
         assert!(p.rect.width >= 30. && p.rect.height >= 30., "{p:?}");
@@ -440,37 +448,51 @@ fn grouped_kickoff_changes_previews_and_settings() {
             assert!(p.rect.width >= size.width + 12., "{label} 被截断");
         }
     }
-    click(&host, &later, "更晚比赛");
-    let last = snapshot(&step(&host, "read"), &[]);
-    let short = layout::expanded(&last.views, last.views.expanded.size, 1280., &Monospace);
-    let only = short
+    let short = full
         .buttons()
         .find(|p| p.page == Some(0) && p.rect.width > 270.)
         .unwrap();
-    assert!(only.rect.y <= rows[0].y, "短列表首行不应下移");
-    assert!(short.size.height < full.size.height, "短组应随内容收拢");
-    assert!(text(full).contains("桑坦德"));
-    click(&host, &last, "更早比赛");
-    let middle = snapshot(&step(&host, "read"), &[]);
-    click(&host, &middle, "更早比赛");
-    let earlier = snapshot(&step(&host, "read"), &[]);
-    assert!(expanded(&earlier.views).contains("已约"));
+    assert!(short.rect.y <= rows[0].y, "短列表首行不应下移");
+    let board = text(full);
+    assert!(board.contains("桑坦德") && board.contains("已约"));
     let session = host.router().open_preferences("football").unwrap().unwrap();
     let page = prefs::page(&session);
+    let PrefsNode::Section { children, .. } = page.tabs[0].children[0].content() else {
+        panic!("缺少关注管理")
+    };
     let PrefsNode::Input {
         field: PrefsInput::MultiSelect { options, .. },
         ..
-    } = page.tabs[0].children[0].content()
+    } = children[0].content()
+    else {
+        panic!("缺少赛事多选")
+    };
+    assert_eq!(options.len(), 29);
+    assert!(options.iter().any(|o| o.label == "中国 · 中超"));
+    let PrefsNode::Input {
+        field: PrefsInput::MultiSelect { options, .. },
+        ..
+    } = children[1].content()
     else {
         panic!("缺少球队多选")
     };
-    assert_eq!(options.len(), 96);
-    assert!(options.iter().any(|o| o.label == "英超 · 阿森纳"));
+    assert!(options.len() >= 751);
+    assert_eq!(
+        options
+            .iter()
+            .filter(|o| o.label.contains("阿森纳"))
+            .count(),
+        1
+    );
+    assert!(options.iter().any(|o| o.label.contains("上海申花")));
     drop(session);
     for (channel, label) in [
         ("scores", "皇家马德里"),
         ("kickoff", "即将开球"),
         ("change", "开球改期"),
+        ("goal", "进球"),
+        ("half", "中场休息"),
+        ("final", "完场"),
     ] {
         preview::check(&host, "football", channel, label);
     }
@@ -531,9 +553,59 @@ fn pending_kickoff_and_manual_opt_out_override_team_rules() {
     assert_eq!(host.unload("football"), UnloadResult::Exited);
 }
 
+fn expand(host: &PluginHost) {
+    assert!(host.send(
+        "football",
+        PluginEvent::Presentation("main".into(), Some(Presentation::Expanded))
+    ));
+}
+
+#[test]
+fn crests_download_on_expansion_and_survive_reload() {
+    let Some(f) = setup("league='eng.1'") else {
+        return;
+    };
+    let cache = std::path::PathBuf::from(std::env::var_os("ISLAND_TEST_APPDATA").unwrap())
+        .join("Island/state/football/crests");
+    let mut host = f.start();
+    snapshot(&step(&host, "eng pre"), &[]);
+    assert!(step(&host, "crests").is_empty());
+    expand(&host);
+    assert!(step(&host, "crests 359 367").is_empty());
+    assert!(step(&host, "crest 359").is_empty());
+    assert!(!cache.join("359.png").exists());
+    let loaded = snapshot(&step(&host, "crest 367"), &[]);
+    let png = fs::read(cache.join("367.png")).unwrap();
+    let spurs = island_script::decode_image(&png, None).unwrap();
+    assert_eq!(spurs.natural, (1, 1));
+    assert_eq!(host.unload("football"), UnloadResult::Exited);
+
+    let mut host = f.start();
+    snapshot(&step(&host, "eng pre"), &[]);
+    expand(&host);
+    let cached = snapshot(&step(&host, "crests 359"), &[]);
+    // 赛程行和顶栏都复用热刺的队徽，固定深色衬底在图下方。
+    for state in [loaded, cached] {
+        let layout = layout::expanded(&state.views, state.views.expanded.size, 1280., &Monospace);
+        for size in [23., 46.] {
+            assert!(layout.primitives.array_windows().any(|[base, crest]| {
+                let (Paint::Canvas(c), Paint::Image(i, _)) = (&base.paint, &crest.paint) else {
+                    return false;
+                };
+                i.source_hash == spurs.source_hash
+                    && (base.rect.width, base.rect.height) == (size, size)
+                    && base.rect.center() == crest.rect.center()
+                    && matches!(&*c.ops, [CanvasOp::Rect { color: CanvasBrush::Solid(ink), corner, .. }]
+                        if *corner > 0. && ink.role == Role::Fixed && ink.themed(None) == Color::rgb(0x25364A))
+            }));
+        }
+    }
+    assert_eq!(host.unload("football"), UnloadResult::Exited);
+}
+
 #[test]
 fn arsenal_follows_across_leagues_and_stats_respect_spoiler_mask() {
-    let Some(f) = setup("teams=['359','83']\nauto='teams'") else {
+    let Some(f) = setup("teams=['359','83']\ncompetitions=['eng.1','esp.1']\nauto='teams'") else {
         return;
     };
     let mut host = f.start();
@@ -550,21 +622,6 @@ fn arsenal_follows_across_leagues_and_stats_respect_spoiler_mask() {
     assert!(board.contains("9 胜场 2") && board.contains("近五场"));
     assert!(!board.contains("控球"));
     let layout = layout::expanded(&eng.views, eng.views.expanded.size, 1280., &Monospace);
-    // 赛程行和顶栏都保留热刺原图，固定深色衬底在图下方。
-    let png = include_bytes!("../../../plugins/football/assets/crests/367.png");
-    let spurs = island_script::decode_image(png, None).unwrap();
-    for size in [23., 46.] {
-        assert!(layout.primitives.array_windows().any(|[base, crest]| {
-            let (Paint::Canvas(c), Paint::Image(i, _)) = (&base.paint, &crest.paint) else {
-                return false;
-            };
-            i.source_hash == spurs.source_hash
-                && (base.rect.width, base.rect.height) == (size, size)
-                && base.rect.center() == crest.rect.center()
-                && matches!(&*c.ops, [CanvasOp::Rect { color: CanvasBrush::Solid(ink), corner, .. }]
-                    if *corner > 0. && ink.role == Role::Fixed && ink.themed(None) == Color::rgb(0x25364A))
-        }));
-    }
     assert!(layout.primitives.iter().any(|p| matches!(&p.paint, Paint::Text(t)
         if &*t.text.content == "负" && t.text.spans.iter().any(|span| span.highlight
             && span.color.is_some_and(|c| c.role == Role::Adaptive && c.themed(None) == Color::rgb(0xFF9099))))));
@@ -608,7 +665,7 @@ fn arsenal_follows_across_leagues_and_stats_respect_spoiler_mask() {
         .unwrap();
     click(&host, &eng, name);
     let picked = snapshot(&step(&host, "read"), &[]);
-    assert!(compact(&picked).contains("曼联"));
+    assert!(!compact(&picked).contains("曼联"));
     let updated = layout::expanded(&picked.views, picked.views.expanded.size, 1280., &Monospace);
     assert!(
         updated.primitives.iter().any(|p| p.page.is_none()
@@ -628,8 +685,8 @@ fn arsenal_follows_across_leagues_and_stats_respect_spoiler_mask() {
     click(&host, &picked, "英超");
     // 西甲请求晚到，既不覆盖英超，也不切回默认联赛。
     let current = snapshot(&step(&host, "feed pre"), &[]);
-    assert!(compact(&current).contains("阿森纳"));
-    click(&host, &current, "我的");
+    assert!(expanded(&current.views).contains("阿森纳"));
+    click(&host, &current, "我的关注");
     let mine = snapshot(&step(&host, "read"), &[]);
     let board = expanded(&mine.views);
     assert!(board.contains("阿森纳") && board.contains("皇家马德里"));
@@ -680,7 +737,7 @@ fn league_switch_keeps_the_tab_under_the_pointer() {
         (layout.size, tab.rect)
     };
     let original = bounds(&first);
-    click(&host, &first, "德甲");
+    click(&host, &first, "我的关注");
     let loading = snapshot(&step(&host, "read"), &[]);
     assert_eq!(bounds(&loading), original);
     assert!(!expanded(&loading.views).contains("皇家马德里"));
@@ -694,12 +751,12 @@ fn league_switch_keeps_the_tab_under_the_pointer() {
     let loaded = snapshot(&step(&host, "eng pre"), &[]);
     assert!(expanded(&loaded.views).contains("阿森纳"));
     assert_eq!(bounds(&loaded), original);
-    // 收起后按预约定位到英超，不再为之前的西甲长列表留空。
+    // 临时浏览后收起，单独预约不改变默认浏览范围，不触发赛况。
     click(&host, &loaded, "提醒阿森纳对托特纳姆热刺");
     assert!(host.send("football", PluginEvent::Presentation("main".into(), None)));
     let reopened = snapshot(&step(&host, "read"), &[]);
-    assert!(compact(&reopened).contains("阿森纳"));
-    assert!(bounds(&reopened).0.height < original.0.height);
+    assert!(!reopened.active && !compact(&reopened).contains("阿森纳"));
+    assert!(expanded(&reopened.views).contains("皇家马德里"));
     assert_eq!(host.unload("football"), UnloadResult::Exited);
 }
 
@@ -725,9 +782,198 @@ fn visiting_another_league_preserves_default_and_single_bookings() {
     snapshot(&step(&host, "feed pre"), &[]);
     snapshot(&step(&host, "eng pre"), &[]);
     let cmds = step(&host, "tick 30");
-    snapshot(&cmds, &["kickoff"]);
+    assert!(!snapshot(&cmds, &["kickoff"]).active);
     assert!(
         matches!(cmds.last(), Some(HostCommand::Alert(a)) if expanded(&a.views).contains("等 3 场"))
     );
+    assert_eq!(host.unload("football"), UnloadResult::Exited);
+}
+
+#[test]
+fn competitions_browse_all_but_only_stars_and_teams_broadcast() {
+    let Some(f) = setup("competitions=['chn.1','eng.1']\nteams=['977','15515']\nhalf=true") else {
+        return;
+    };
+    let mut host = f.start();
+    snapshot(&step(&host, "eng live"), &[]);
+    let all = snapshot(&step(&host, "chn live"), &[]);
+    let board = expanded(&all.views);
+    assert!(board.contains("阿森纳") && board.contains("北京国安") && board.contains("跟队"));
+    assert!(all.active && compact(&all).contains("申花"));
+    click(&host, &all, "加星上海申花对上海海港（已跟队）");
+    let star = snapshot(&step(&host, "read"), &[]);
+    click(&host, &star, "刷新赛程");
+    // 同时关注双方又加星只报一次，未关注场次的进球不推送。
+    let cmds = step(&host, "chn goal");
+    let scored = snapshot(&cmds, &["goal"]);
+    assert!(
+        matches!(cmds.last(),Some(HostCommand::Alert(a)) if expanded(&a.views).contains("4 – 1"))
+    );
+    click(&host, &scored, "取消加星上海申花对上海海港（已跟队）");
+    let followed = snapshot(&step(&host, "read"), &[]);
+    assert!(followed.active);
+    click(&host, &followed, "加星北京国安对山东泰山");
+    let two = snapshot(&step(&host, "read"), &[]);
+    assert!(compact(&two).contains("+1"));
+    let layout = layout::expanded(&two.views, two.views.expanded.size, 1280., &Monospace);
+    let select = layout
+        .buttons()
+        .find_map(|p| match &p.paint {
+            Paint::Button(b) if b.plain => b
+                .accessible_name
+                .as_deref()
+                .filter(|s| s.starts_with("中超") && s.contains("北京国安")),
+            _ => None,
+        })
+        .unwrap();
+    click(&host, &two, select);
+    let picked = snapshot(&step(&host, "read"), &[]);
+    assert!(compact(&picked).contains("国安"));
+    click(&host, &picked, "我的关注");
+    let mine = snapshot(&step(&host, "read"), &[]);
+    assert!(!expanded(&mine.views).contains("阿森纳"));
+    click(&host, &mine, "隐藏本场比分");
+    let masked = snapshot(&step(&host, "read"), &[]);
+    click(&host, &masked, "刷新赛程");
+    let half = snapshot(&step(&host, "chn half"), &["half"]);
+    assert!(compact(&half).contains("比分已隐藏"));
+    click(&host, &half, "刷新赛程");
+    let end = snapshot(&step(&host, "chn final"), &["final"]);
+    assert!(expanded(&end.views).contains("揭晓本场") && !compact(&end).contains("3 – 1"));
+    let cross = snapshot(&step(&host, "cup asia"), &[]);
+    assert!(expanded(&cross.views).contains("亚冠精英"));
+    assert_eq!(host.unload("football"), UnloadResult::Exited);
+}
+
+#[test]
+fn cup_results_and_stars_are_independent_of_default_league() {
+    let Some(f) = setup("teams=['359']") else {
+        return;
+    };
+    let mut host = f.start();
+    let cup = snapshot(&step(&host, "cup pens"), &[]);
+    let board = expanded(&cup.views);
+    for expected in [
+        "欧冠",
+        "1/8 决赛",
+        "次回合",
+        "3 – 1",
+        "总比分 4 – 4",
+        "点球 3 – 5",
+        "皇马晋级",
+    ] {
+        assert!(board.contains(expected), "{expected}: {board}");
+    }
+    click(&host, &cup, "隐藏本场比分");
+    let masked = snapshot(&step(&host, "read"), &[]);
+    let board = expanded(&masked.views);
+    for hidden in ["总比分", "3 – 1", "3 – 5", "晋级"] {
+        assert!(!board.contains(hidden), "{board}");
+    }
+    let other = snapshot(&step(&host, "cup eng"), &[]);
+    assert!(!expanded(&other.views).contains("联赛积分"));
+    assert_eq!(host.unload("football"), UnloadResult::Exited);
+}
+
+#[test]
+fn catalog_manual_browse_and_stars_survive_reload() {
+    let Some(f) = setup("") else { return };
+    let mut host = f.start();
+    let initial = snapshot(&step(&host, "feed live"), &[]);
+    assert!(!initial.active && !compact(&initial).contains("3 – 1"));
+    click(&host, &initial, "更多赛事");
+    let menu = snapshot(&step(&host, "read"), &[]);
+    let board = expanded(&menu.views);
+    for title in ["英冠", "中超", "欧冠", "意大利杯", "联赛杯", "解放者杯"] {
+        assert!(board.contains(title), "{board}");
+    }
+    click(&host, &menu, "联赛杯");
+    let cup = snapshot(&step(&host, "cup eng"), &[]);
+    assert!(!cup.active);
+    click(&host, &cup, "加星阿森纳对皇家马德里");
+    let starred = snapshot(&step(&host, "tick 30"), &[]);
+    assert!(starred.active && !expanded(&starred.views).contains("已约"));
+    click(&host, &starred, "全部比赛");
+    let all = snapshot(&step(&host, "read"), &[]);
+    check_motion(&host, &all);
+    click(&host, &all, "西甲");
+    let visiting = snapshot(&step(&host, "read"), &[]);
+    assert!(expanded(&visiting.views).contains("3 – 1") && compact(&visiting).contains("阿森纳"));
+    assert_eq!(host.unload("football"), UnloadResult::Exited);
+    let mut host = f.start();
+    let restored = snapshot(&step(&host, "cup eng"), &[]);
+    assert!(expanded(&restored.views).contains('★'));
+    click(&host, &restored, "取消加星阿森纳对皇家马德里");
+    let unstarred = snapshot(&step(&host, "read"), &[]);
+    assert!(!unstarred.active && !expanded(&unstarred.views).contains("阿森纳"));
+    assert_eq!(host.unload("football"), UnloadResult::Exited);
+}
+
+#[test]
+fn wheel_reaches_all_500_matches_in_both_directions() {
+    let Some(f) = setup("") else { return };
+    let mut host = f.start();
+    let board = snapshot(&step(&host, "feed limit"), &[]);
+    let (mut stage, mut now) = open(&host, &board, 720.);
+    expand(&host);
+    assert!(step(&host, "crests").is_empty(), "预排页不应下载队徽");
+    let point = stage.frame().blobs.last().unwrap().contour.center;
+    for delta in [-120, 120] {
+        // 预排页有重叠，只统计实际可点击的比赛，验证补页后不跳场、不重复。
+        let mut seen = HashSet::new();
+        loop {
+            stage.draw_commands(|c| {
+                if c.interactive
+                    && let NodeId::Stable(Identity::Key(key)) = c.node
+                    && key.0.starts_with("match:")
+                {
+                    assert!(seen.insert(key.clone()), "滚动时重复显示 {key:?}");
+                }
+            });
+            stage.handle(Input::Wheel { point, delta }, now);
+            let Some(event) = stage
+                .drain_events()
+                .find(|e| matches!(e, StageEvent::PageChanged(_)))
+            else {
+                settle(&mut stage, &mut now);
+                break;
+            };
+            assert!(host.route(event));
+            for cmd in step(&host, "read") {
+                stage.handle(Input::Command(cmd), now);
+            }
+            settle(&mut stage, &mut now);
+        }
+        assert_eq!(seen.len(), 500, "滚轮方向 {delta}");
+        assert!(step(&host, "crests 90").is_empty());
+    }
+    stage.handle(Input::BeginNavigation, now);
+    for key in [NavigationKey::PageDown, NavigationKey::PageUp] {
+        stage.handle(Input::Key(key), now);
+        assert!(
+            stage
+                .drain_events()
+                .any(|e| matches!(e, StageEvent::PageChanged(_)))
+        );
+    }
+    assert_eq!(host.unload("football"), UnloadResult::Exited);
+}
+
+#[test]
+fn legacy_booking_is_not_a_star() {
+    let Some(f) = setup("") else { return };
+    let state = std::path::PathBuf::from(std::env::var_os("ISLAND_TEST_APPDATA").unwrap())
+        .join("Island/state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        state.join("football.tsv"),
+        "esp.1:1\t1797796800\ty\ty\t1797796800\t0\n",
+    )
+    .unwrap();
+    let mut host = f.start();
+    let pre = snapshot(&step(&host, "feed pre"), &[]);
+    let board = expanded(&pre.views);
+    assert!(board.contains("已约") && board.contains("揭晓本场") && !board.contains('★'));
+    assert!(!snapshot(&step(&host, "tick 30"), &["kickoff"]).active);
     assert_eq!(host.unload("football"), UnloadResult::Exited);
 }

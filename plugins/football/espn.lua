@@ -1,6 +1,8 @@
 -- ESPN 网页比分板。月历和比赛日返回相同结构，按赛事代码和日期查询。
 local json, ffi = require "island.json", require "ffi"
+local teams = require("league").teams
 local M = {}
+local limit = 500
 
 ffi.cdef [[
     int __stdcall SystemTimeToFileTime(const uint16_t *, uint64_t *);
@@ -96,6 +98,22 @@ local function scorers(m, details)
     m.homeGoals, m.awayGoals = table.concat(goals[m.home], " · "), table.concat(goals[m.away], " · ")
 end
 
+local rounds = {
+    ["league-phase"] = "联赛阶段", ["league-stage"] = "联赛阶段", ["group-stage"] = "小组赛",
+    ["qualifying-round"] = "资格赛", ["knockout-round-playoffs"] = "淘汰赛附加赛",
+    ["knockout-phase-playoffs"] = "淘汰赛附加赛", ["playoffs"] = "附加赛",
+    ["round-of-64"] = "64 强", ["round-of-32"] = "32 强", ["round-of-16"] = "1/8 决赛",
+    quarterfinals = "1/4 决赛", semifinals = "半决赛", final = "决赛",
+}
+for i, n in ipairs({ "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth" }) do
+    rounds[n .. "-round"] = "第 " .. i .. " 轮"
+end
+
+local function score(a, b)
+    a, b = tostring(a), tostring(b)
+    if a:match("^%d%d?$") and b:match("^%d%d?$") then return a .. " – " .. b end
+end
+
 local function event(league, e, now)
     local c = e.competitions[1]
     local home, away = c.competitors[1], c.competitors[2]
@@ -108,30 +126,52 @@ local function event(league, e, now)
         minute = minute(e.status.displayClock), period = e.status.period,
     }
     assert(m.home ~= m.away)
+    if league.cup then
+        m.round = rounds[e.season.slug]
+        -- 单场超级杯的赛季标识是赛事名，四队制超级杯另有半决赛和决赛标识。
+        if not m.round and (league.code:match("%.super_cup$") or league.code == "eng.charity") then m.round = "决赛" end
+        if c.leg then m.leg = c.leg.value == 1 and "首回合" or "次回合" end
+    end
     local venue = type(c.venue) == "table" and c.venue.fullName
     if type(venue) == "string" and #venue <= 120 and not venue:find("%c") then m.venue = venue end
     if m.phase == "live" or m.phase == "half" or m.phase == "over" or m.phase == "suspended" then
-        local a, b = tostring(home.score), tostring(away.score)
-        if a:match("^%d%d?$") and b:match("^%d%d?$") then m.score = a .. " – " .. b end
+        m.score = score(home.score, away.score)
+        if m.score then m.goals = tonumber(home.score) + tonumber(away.score) end
+        if league.cup then
+            -- 总比分、点球独立于本场进球，次回合胜者未必晋级。
+            m.aggregate = score(home.aggregateScore, away.aggregateScore)
+            m.penalties = score(home.shootoutScore, away.shootoutScore)
+            if m.phase == "over" and m.round ~= "小组赛" and m.round ~= "联赛阶段" then
+                m.advance = home.advance and m.home or away.advance and m.away or nil
+                if not c.leg and not m.advance then
+                    m.advance = home.winner and m.home or away.winner and m.away or nil
+                end
+            end
+        end
         m.homeStats, m.awayStats = stats(home), stats(away)
         scorers(m, c.details)
-    else
+    elseif not league.cup then
         m.homeRecord, m.awayRecord = record(home), record(away)
     end
     -- 升班马在更新译名表前也能正常显示、关注。
     for _, side in ipairs({ home, away }) do
         local id, abbr = side.team.id, side.team.abbreviation
-        if not league.teams[id] and type(abbr) == "string" and abbr:match("^%w%w?%w?%w?$") then
-            league.teams[id] = { abbr, abbr }
+        if not teams[id] and type(abbr) == "string" and abbr:match("^%w%w?%w?%w?$") then
+            teams[id] = { abbr, abbr, league = league }
         end
-        assert(league.teams[id])
+        assert(teams[id])
+        -- 部分杯赛队徽使用 GUID 路径，直接用比分板给出的 ESPN 图片地址。
+        local logo = side.team.logo
+        if type(logo) == "string" and logo:match("^https://a%.espncdn%.com/[%w/_%-]+%.png$") then
+            teams[id].logo = logo
+        end
     end
     return m
 end
 
 function M.url(league, period)
     return "https://site.api.espn.com/apis/site/v2/sports/soccer/" .. league.code
-        .. "/scoreboard?dates=" .. period .. "&limit=100"
+        .. "/scoreboard?dates=" .. period .. "&limit=" .. limit
 end
 
 function M.decode(league, reply, now)
@@ -142,7 +182,7 @@ function M.decode(league, reply, now)
         assert(data.leagues[1].slug == league.code and type(data.events) == "table")
         local result = {}
         for k, e in pairs(data.events) do
-            assert(type(k) == "number" and k <= 100)
+            assert(type(k) == "number" and k <= limit)
             local m = event(league, e, now)
             assert(not result[m.id])
             result[m.id] = m

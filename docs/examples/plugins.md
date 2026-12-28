@@ -12,7 +12,7 @@
 | [`devices`](../modules/system.md) | `island/devices.dll` | 「显示与设备」常驻显示蓝牙与 2.4G 无线外设电量，充电时显示闪电和流光。可逐台设置名称、图标和显示开关，收起时最多显示 1–4 台。展开时电量环和读数移入对应设备行；超过四台时移入固定顶栏，下方分页浏览。支持自动与手动刷新、预警与告警阈值、颜色和电量提示 |
 | [`dock-avoidance`](../modules/obstacles.md) | `island/obstacles.dll` | 宿主 0.4.13 起。顶部和右侧胶囊自动避开标题栏按钮、Chrome / Edge / 360 标签栏操作区及 WPS 标签页和工具栏。可分别开关应用避让，调整安全间距和归位延迟 |
 | [`fluxdown`](fluxdown.md) | `fluxdown.store/NOTICE.txt` | 查看本机 FluxDown 下载任务、分段进度、速度和剩余时间，接收完成或失败提醒。启用本机管理 API 后可逐个暂停、继续 |
-| [`football`](../football.md) | `island/json.dll` | 切换英超、西甲、德甲、意甲和法甲，同屏看赛程、比分与技术统计，跨联赛关注球队、预约提醒或隐藏比分 |
+| [`football`](../football.md) | `island/json.dll` | 中超、五大联赛及次级联赛、国内杯赛和洲际杯赛共 29 项，混合看赛程，跨赛事跟队或单场加星，独立预约开球、隐藏比分 |
 | [`ime`](#输入法指示) | `island/ime.dll` | 自选中英、大小写、全半角与标点的顺序、布局和样式，展开可切换四项状态并打开系统语言设置 |
 | [`liquid-glass`](../guide/theming.md#主题示例) | 无 | 宿主 0.4.16 起。在「首页 → 交互与动效 → 主题」选择「液态玻璃」，切换清透与深色外观，调节透明度、磨砂和镜边折光。流体壁纸随开合和按压变化，无需采集桌面 |
 | [`mail`](../modules/mail.md) | `island/mail.dll`、`island/clipboard.dll`、`mail.store/` 下的服务商图标 | 合并多个 IMAP 收件箱近 3 天的邮件，可在岛上通过 SMTP 写信、回复和转发。点通知直达邮件，点 ✓ 同步单封已读，点 × 仅在本机关闭。支持一键复制正文或验证码、列表全部已读、未读和验证码筛选 |
