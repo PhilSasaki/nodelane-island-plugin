@@ -15,7 +15,7 @@
 | [`football`](../football.md) | `island/json.dll` | 切换英超、西甲、德甲、意甲和法甲，同屏看赛程、比分与技术统计，跨联赛关注球队、预约提醒或隐藏比分 |
 | [`ime`](#输入法指示) | `island/ime.dll` | 自选中英、大小写、全半角与标点的顺序、布局和样式，展开可切换四项状态并打开系统语言设置 |
 | [`liquid-glass`](../guide/theming.md#主题示例) | 无 | 宿主 0.4.16 起。在「首页 → 交互与动效 → 主题」选择「液态玻璃」，切换清透与深色外观，调节透明度、磨砂和镜边折光。流体壁纸随开合和按压变化，无需采集桌面 |
-| [`mail`](../modules/mail.md) | `island/mail.dll`、`island/clipboard.dll`、`mail.store/` 下的服务商图标 | 合并多个 IMAP 收件箱近 3 天的邮件，可在岛上通过 SMTP 写信、回复和转发。默认只显示未读并同步已读，点 × 仅在本机关闭通知。可开启「只显示验证码」或关闭「只显示未读」 |
+| [`mail`](../modules/mail.md) | `island/mail.dll`、`island/clipboard.dll`、`mail.store/` 下的服务商图标 | 合并多个 IMAP 收件箱近 3 天的邮件，可在岛上通过 SMTP 写信、回复和转发。点通知直达邮件，点 ✓ 同步单封已读，点 × 仅在本机关闭。支持一键复制正文或验证码、列表全部已读、未读和验证码筛选 |
 | [`media`](#正在播放) | `island/media.dll`、`island/json.dll`、`media.store/coast.jpg`（预览封面）、`media.store/NOTICE.txt` | 系统播控、QQ 音乐 / 汽水音乐 / 网易云红心、进度跳转、封面配色、收起态与整页同步歌词、系统主音量 |
 | `netease-mailmaster` | `helpers/` 下的辅助程序、依赖和许可声明 | 查看网易邮箱大师的未读邮件和正文预览，在客户端回复，可选通过 IMAP 同步单封已读 |
 | `network` | `island/network.dll` | 上传和下载速度可左右或上下排列，支持固定 `KB/s` 或 `MB/s` 单位，展开查看外网信息和流量趋势 |

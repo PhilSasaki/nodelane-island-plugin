@@ -2,8 +2,8 @@
 ==IslandPlugin==
 @id          mail
 @name        邮箱
-@description 合并多个 IMAP 邮箱，支持 Gmail 分类收信、未读与验证码过滤、一键复制验证码、同步已读及 SMTP 发信、回复与转发
-@version     0.1.23
+@description 合并多个 IMAP 邮箱，支持 Gmail 分类收信、未读与验证码过滤、一键已读、复制正文和验证码及 SMTP 发信、回复与转发
+@version     0.1.28
 @author      NodeLane
 @api         1
 @min_host    0.4.15
@@ -13,8 +13,8 @@
 
 ==Settings==
 accounts = { type = "custom", label = "邮箱账号", default = [] }
-unread_only = { type = "toggle", label = "只显示未读", default = true, description = "只显示近 3 天的未读邮件；打开、复制验证码或关闭通知后从本机隐藏。关闭此选项后也显示预览范围内的已读邮件。" }
-code_only = { type = "toggle", label = "只显示验证码", default = false, description = "普通邮件不显示也不弹窗，在本机视为已读；只保留带验证码的邮件。开启期间，打开邮件和复制验证码不会改动邮箱里的已读状态。" }
+unread_only = { type = "toggle", label = "只显示未读", default = true, description = "只显示近 3 天的未读邮件；打开、标为已读、复制验证码或关闭通知后从本机隐藏。关闭此选项后也显示预览范围内的已读邮件。" }
+code_only = { type = "toggle", label = "只显示验证码", default = false, description = "普通邮件不显示也不弹窗，在本机视为已读；只保留带验证码的邮件。开启期间，打开邮件、标为已读和复制验证码都只更新本机状态。" }
 interval = { type = "number", label = "收信间隔", default = 30, min = 10, max = 600, step = 5, unit = "秒", description = "没有收到服务器推送时的兜底收信间隔；支持 IMAP IDLE 的邮箱有新信会立即刷新。" }
 ==/Settings==
 
@@ -827,12 +827,12 @@ local function mail_tab()
     end
     children[#children + 1] = island.prefs.row {
         id = "mail-intro",
-        title = "连接邮箱后，新邮件显示在通知页和岛上，邮件里的验证码可以直接复制。",
+        title = "连接邮箱后，新邮件显示在通知页和岛上，可一键复制正文或验证码。",
         description = "邮件客户端或网页邮箱已经发出 Windows 通知的，不需要再连接。",
     }
     children[#children + 1] = island.prefs.section {
         id = "mail-accounts", title = "邮箱账号",
-        description = "收发信自动跟随 Windows 系统代理。只读取收件箱里的新邮件，不改变已读状态。授权码或登录凭据加密保存在本机。",
+        description = "收发信自动跟随 Windows 系统代理。收信本身不改变已读状态。授权码或登录凭据加密保存在本机。",
         actions = { island.prefs.action { id = "mail-add", label = "添加邮箱", icon = "Add",
             style = "primary", on_click = "add_account" } },
         children = { island.prefs.collection {
@@ -843,7 +843,9 @@ local function mail_tab()
     }
     children[#children + 1] = island.prefs.settings_section { keys = { "unread_only", "code_only", "interval" } }
     children[#children + 1] = island.prefs.section { title = "阅读与提醒", children = {
-        island.prefs.row { title = "每个账号只同步近 3 天的邮件", description = "预览最近 12 封邮件和最近 12 封未读。首次收信时，已有未读会亮红点，但不弹提醒。默认只显示未读，打开邮件或成功复制验证码后同步为已读。" },
+        island.prefs.row { title = "每个账号只同步近 3 天的邮件", description = "预览最近 12 封邮件和最近 12 封未读。首次收信时，已有未读会亮红点，但不弹提醒。点「全部已读」处理当前列表各页的未读邮件，最多 16 封。" },
+        island.prefs.row { title = "点通知打开邮件", description = "点通知里的 ✓ 直接标为已读，点绿色验证码复制。默认打开邮件、标为已读或成功复制验证码后同步到邮箱。" },
+        island.prefs.row { title = "复制正文", description = "打开邮件后，点「回复」左侧的「复制正文」即可复制岛内预览的纯文本。" },
         island.prefs.row { title = "关闭通知与删除账号", description = "点 × 只在本机隐藏通知并标为已读，不会删除服务器邮件；删除邮箱账号会一并清除已保存的授权码。" },
     } }
     return { id = "mail", title = "收信", children = children }
@@ -959,7 +961,7 @@ local function editor_view()
     children[#children + 1] = island.prefs.row {
         id = "connect-privacy", icon = "Lock",
         title = (info.secret or "授权码") .. "加密保存在本机，只发往 " .. servers .. "。",
-        description = "只读取新到的邮件，不改变已读状态。",
+        description = "收信本身不改变已读状态。",
     }
     local ready = not busy and (not info.categories or #editor.categories > 0)
     if ready then
@@ -1103,6 +1105,12 @@ local function read(row)
     end
 end
 
+local function open_mail(row)
+    read(row)
+    current = row
+    publish()
+end
+
 local function dismiss_mail(row)
     retract(row)
     -- 只撤回本机通知，不发送 IMAP 请求，也不取消此前阅读排队的已读同步。
@@ -1117,10 +1125,29 @@ local function feedback(ok)
     return p.feedback { kind = ok and "success" or "error", title = ok and "验证码已复制" or "复制失败，请重试" }
 end
 
-local function copy(row)
+local body_notice
+
+local function copy_text(text)
+    -- 只在最近一次复制的按钮上显示结果，改点验证码也会清除正文回执。
+    if body_notice then body_notice.timer:cancel(); body_notice = nil end
+    local ok, written = pcall(clipboard.write, text)
+    return ok and written
+end
+
+local function body_button(row)
+    local label = body_notice and body_notice.row == row and body_notice.label or "复制正文"
+    return ui.button(ui.text(label), function()
+        local copied = copy_text(row.body)
+        body_notice = { row = row, label = copied and "已复制" or "复制失败" }
+        body_notice.timer = island.after(1500, function() body_notice = nil; publish() end)
+        publish()
+    end, { key = "copy-body:" .. row.key, accessible_name = "复制邮件正文，" .. row.subject,
+        frame = { w = 70, h = 30 }, shrink = false })
+end
+
+local function copy_code(row)
     clear_sent()
-    local ok, written = pcall(clipboard.write, row.code)
-    local copied = ok and written
+    local copied = copy_text(row.code)
     if copied then read(row) end
     row.mark = copied and "Check" or "Warning"
     publish()
@@ -1134,8 +1161,20 @@ local function code_button(row, height)
     return ui.button(ui.hstack { spacing = 4, padding = { x = 6 },
         ui.text(row.code, { style = wide and "caption" or "label", color = mint, shrink = false }),
         ui.symbol(row.mark or "Copy", { size = 15, color = row.mark == "Warning" and color.warning or mint }),
-    }, function() copy(row) end, { key = "copy:" .. row.key, accent = mint, frame = { w = wide and 120 or nil, h = height or 36 }, shrink = false,
+    }, function() copy_code(row) end, { key = "copy:" .. row.key, accent = mint, frame = { w = wide and 120 or nil, h = height or 36 }, shrink = false,
         accessible_name = "复制验证码 " .. row.code })
+end
+
+local function circle(key, symbol, label, click, loading)
+    return ui.button(ui.symbol(symbol, { size = 16 }), click, { key = key, accessible_name = label,
+        frame = { w = 36, h = 36 }, shrink = false, loading = loading })
+end
+
+local function read_button(row)
+    return circle("read:" .. row.key, "Check", "标为已读", function()
+        read(row)
+        publish()
+    end)
 end
 
 local function dismiss_button(row)
@@ -1151,11 +1190,12 @@ local function banner(row)
     return {
         compact = { leading = logo(row.account.provider, 22), trailing = ui.text(label, { color = tint }) },
         expanded = { size = "m", leading = logo(row.account.provider, 44),
-            center = ui.hstack { spacing = 6, frame = { w = "fill" },
-                p.titles(row.sender, row.address ~= "" and row.address or row.account.email),
-                ui.spacer(), code_button(row),
-            },
-            bottom = ui.text(row.code and "点击复制验证码" or row.subject, { lines = 2, color = color.secondary }) },
+            center = p.titles(row.sender, row.address ~= "" and row.address or row.account.email),
+            trailing = ui.hstack { spacing = 6, read_button(row), dismiss_button(row) },
+            bottom = ui.hstack { spacing = 6, frame = { w = "fill" },
+                ui.text(row.subject, { lines = 2, color = color.secondary, frame = { w = "fill" } }),
+                code_button(row),
+            } },
     }
 end
 
@@ -1166,13 +1206,19 @@ local function notify(row)
     local entry = { key = row.key }
     alerts[kind] = entry
     entry.handle = island.alert { id = row.key, channel = kind, view = banner(row), accent = row.code and mint or blue,
-        duration = row.code and 10 or 4, on_click = row.code and function() copy(row) end,
+        duration = row.code and 10 or 4, on_click = function()
+            open_mail(row)
+            island.expand(act)
+        end,
         on_end = function() dismiss(kind, entry) end }
     -- 验证码主动撤回，避免自然超时后留在宿主的待阅列表。
     if row.code then
         entry.timer = island.after(8000, function() if alerts[kind] == entry then dismiss(kind) end end)
     end
 end
+
+-- 列表、阅读和写信共用尺寸。XL 正文高 160，正好排三行 48 和两个 8 DIP 间距。
+local panel = { tier = "xl", w = 520, h = 280 }
 
 local function stamp(row)
     if row.time > 0 and row.time < 4102444800 then return os.date("%m-%d %H:%M", row.time) end
@@ -1181,13 +1227,18 @@ end
 
 local function list(s)
     local pages = { key = "mail:" .. s.scope }
+    local unread = {}
     if s.sent then pages.on_change = function() clear_sent(); publish() end end
-    for i = 1, math.min(#s.rows, 16), 2 do
+    local count = math.min(#s.rows, 16)
+    for i = 1, count, 3 do
         local page = { key = "page:" .. i, spacing = 8, frame = { w = "fill" } }
-        for j = i, math.min(i + 1, #s.rows) do
+        for j = i, math.min(i + 2, count) do
             local row = s.rows[j]
+            -- 批量操作只覆盖本次排入各页的未读邮件，沿用每个账号的串行同步。
+            local is_unread = flagged(row)
+            if is_unread then unread[#unread + 1] = row end
             local item = ui.hstack { spacing = 8, padding = { x = 10 }, frame = { w = "fill" },
-                logo(row.account.provider, 22, flagged(row)),
+                logo(row.account.provider, 22, is_unread),
                 ui.vstack { align = "start", spacing = 2, frame = { w = "fill" },
                     ui.hstack { spacing = 4, frame = { w = "fill" },
                         ui.text(row.sender), ui.spacer(),
@@ -1197,29 +1248,21 @@ local function list(s)
                 },
             }
             page[#page + 1] = ui.hstack { spacing = 6, frame = { w = "fill" },
-                ui.button(item, function()
-                    read(row)
-                    current = row
-                    publish()
-                end, { key = "open:" .. row.key, style = "plain", frame = { w = "fill", h = 46 },
-                    accessible_name = (flagged(row) and "未读，" or "") .. "阅读 " .. row.sender .. "，" .. row.subject }),
+                ui.button(item, function() open_mail(row) end,
+                    { key = "open:" .. row.key, style = "plain", frame = { w = "fill", h = 48 },
+                        accessible_name = (is_unread and "未读，" or "") .. "阅读 " .. row.sender .. "，" .. row.subject }),
                 code_button(row),
                 dismiss_button(row),
             }
         end
         pages[#pages + 1] = ui.vstack(page)
     end
-    return #pages > 1 and ui.pager(pages) or pages[1]
-end
-
-local function circle(key, symbol, label, click, loading)
-    return ui.button(ui.symbol(symbol, { size = 16 }), click, { key = key, accessible_name = label,
-        frame = { w = 36, h = 36 }, shrink = false, loading = loading })
+    return #pages > 1 and ui.pager(pages) or pages[1], unread
 end
 
 -- XL 的正文从 y=100 开始；阅读和写信共用一条分隔线，正文占满可用宽度。
-local mail_divider = ui.canvas(480, 260, function(g)
-    g:rect(24, 92, 432, 1, { color = ui.color.divider })
+local mail_divider = ui.canvas(panel.w, panel.h, function(g)
+    g:rect(24, 92, panel.w - 48, 1, { color = ui.color.divider })
 end)
 
 -- 手动配置的地址可能包含硬换行，宿主只接受单行滚动。
@@ -1389,7 +1432,7 @@ local function draft_view(d)
     if d.pending then
         return {
             active = true, minimal = icon, compact = { leading = icon, trailing = title },
-            expanded = { size = "xl", background = mail_divider, bottom = editor,
+            expanded = { size = panel, background = mail_divider, bottom = editor,
                 leading = ui.text(d.review or "新输入", { style = "title" }), center = review_input(d) },
         }
     end
@@ -1437,14 +1480,19 @@ local function draft_view(d)
         minimal = icon,
         compact = { leading = icon, trailing = title },
         expanded = {
-            size = "xl", background = mail_divider,
+            size = panel, background = mail_divider,
             leading = leading, center = center, trailing = trailing, bottom = editor,
         },
     }
 end
 
+-- 草稿覆盖发起写信的列表或原信。点新信通知临时查看详情，返回或收起后继续写信。
+local function editing()
+    return island_draft and (not current or current == island_draft.source)
+end
+
 local function view(s)
-    if island_draft then return draft_view(island_draft) end
+    if editing() then return draft_view(island_draft) end
     local icon = logo(s.provider, 22, s.unread, "mail")
     -- 复用状态行的 Key，让宿主迁移同一份回执；重开时由列表状态接替，不等呈现回调。
     local label = s.sent and ui.text("邮件已发送", { key = "sub", style = "caption", color = ui.color.positive, shrink = false })
@@ -1453,11 +1501,11 @@ local function view(s)
     local row = s.current
     if row then
         local from = row.address ~= "" and row.address or row.sender
-        expanded = { size = "xl", background = mail_divider,
+        expanded = { size = panel, background = mail_divider,
             leading = ui.vstack { align = "start", frame = { w = "fill" }, spacing = 2,
                 ui.button(ui.hstack { spacing = 4, ui.symbol("ChevronLeft", { size = 13 }), ui.text("返回") },
                     function() current = nil; publish() end,
-                    { key = "back", accessible_name = "返回收件箱", frame = { w = "fill", h = 28 } }),
+                    { key = "back", accessible_name = island_draft and "返回草稿" or "返回收件箱", frame = { w = "fill", h = 28 } }),
                 ui.text("发件人", { color = color.secondary }),
                 ui.hstack { frame = { w = "fill" }, ui.text("收件人", { color = color.secondary }),
                     ui.spacer(), logo(row.account.provider, 16, nil, "mail") },
@@ -1477,6 +1525,7 @@ local function view(s)
                         },
                         ui.text(row.recipient ~= "" and row.recipient or row.account.email, { truncate = "middle" }),
                     },
+                    body_button(row),
                     ui.button(ui.text("回复"), function() reply_draft(row) end,
                         { key = "reply:" .. row.key, accessible_name = "回复邮件",
                             frame = { w = 42, h = 30 }, shrink = false }),
@@ -1489,7 +1538,7 @@ local function view(s)
             bottom = ui.scroll_text(row.body, { key = "body:" .. row.key }),
         }
     else
-        local bottom = list(s)
+        local bottom, unread = list(s)
         -- 设置占右栏，与列表的关闭按钮对齐；其余按钮沿用宿主固定的 12 DIP 栏间距。
         local header = { frame = { w = "fill" }, spacing = 12,
             ui.vstack { frame = { w = "fill", min_w = 48 }, align = "start", spacing = 2,
@@ -1509,11 +1558,18 @@ local function view(s)
             trailing = ui.button(ui.text("添加邮箱"), island.open_settings,
                 { key = "settings", frame = { w = 88, h = 36 } })
         else
+            header[#header + 1] = ui.button(ui.hstack { spacing = 5,
+                ui.symbol("Check", { size = 16 }), ui.text("全部已读"),
+            }, function()
+                for _, item in ipairs(unread) do read(item) end
+                publish()
+            end, { key = "read:all:" .. s.scope, accessible_name = "将列表中的 " .. #unread .. " 封邮件标为已读",
+                accent = blue, disabled = #unread == 0, shrink = false, frame = { w = 96, h = 36 } })
             header[#header + 1] = circle("compose", "Edit", "写邮件", start_new_mail)
             header[#header + 1] = circle("refresh", "Refresh", "立即收信", function() refresh(true) end, s.loading)
             trailing = circle("settings", "Settings", "邮箱设置", island.open_settings)
         end
-        expanded = { size = bottom and "l" or "s", leading = logo(s.provider, 44, s.unread, "mail"),
+        expanded = { size = bottom and panel or { tier = "s", w = panel.w }, leading = logo(s.provider, 44, s.unread, "mail"),
             center = ui.hstack(header), trailing = trailing, bottom = bottom }
     end
     local narrow = label and ui.zstack { key = "mail", align = "end",
@@ -1528,7 +1584,7 @@ function publish()
         clear_sent()
     end
     -- 输入时只刷新写信视图；离开草稿时再汇总和排序各邮箱。
-    if act and island_draft then return act:set {} end
+    if act and editing() then return act:set {} end
     local selected = boxes[scope] or (#boxes == 1 and boxes[1])
     local s = { scope = scope, rows = {}, unread = false, current = current, empty = #boxes == 0, multiple = #boxes > 1,
         title = selected and selected.a.email or "收件箱", provider = selected and selected.a.provider,
@@ -1573,7 +1629,7 @@ end
 start_island_draft = function(fields)
     if not fields then return end
     island_draft = {
-        kind = fields.kind or "new", account = fields.account or "",
+        source = current, kind = fields.kind or "new", account = fields.account or "",
         in_reply_to = fields.in_reply_to or "", references = fields.references or "",
         to = fields.to or "", cc = fields.cc or "", bcc = fields.bcc or "",
         subject = fields.subject or "", body = fields.body or "",
@@ -1838,9 +1894,11 @@ island.preview(function(r)
     local row = { key = "demo", sender = "云端相册", subject = "登录验证码", account = { email = "demo@example.com" },
         address = "login@example.com", time = os.time(), unread = true, code = "028641" }
     local note = { key = "note", sender = "小林", subject = "周末的骑行路线", address = "lin@example.com",
-        account = row.account, time = row.time - 3600 }
+        account = row.account, time = row.time - 3600, unread = true }
     if r.channel == "inbox" then
-        return { accent = blue, view = view { rows = { row, note }, title = "收件箱", status = "有未读邮件",
+        local third = { key = "schedule", sender = "会议助手", subject = "下周一的项目例会已改到下午",
+            account = row.account, time = row.time - 7200, unread = true }
+        return { accent = blue, view = view { rows = { row, note, third }, title = "收件箱", status = "有未读邮件",
             scope = 0, unread = true, multiple = true } }
     elseif r.channel == "newmail" then return { accent = blue, view = banner(note) }
     elseif r.channel == "code" then return { accent = mint, view = banner(row) }
@@ -1853,7 +1911,7 @@ island.on("presentation", function(id, mode)
     -- 收起时详情退回列表，胶囊沿用原计时器；快速重开的通知可能只剩最后一次展开。
     if inbox_expanded then
         if sent_notice then clear_sent(); publish() end
-    elseif not island_draft and (current or was_expanded and sent_notice) then
+    elseif not editing() and (current or was_expanded and sent_notice) then
         current = nil
         if sent_notice then sent_notice.current = nil end
         publish()

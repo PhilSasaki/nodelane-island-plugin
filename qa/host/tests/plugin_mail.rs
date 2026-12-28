@@ -21,13 +21,13 @@ mod support;
 use forms::{collection, rows};
 use inbox::{activity, button, click, compact, expanded, press, step};
 use island_core::{
-    activity::{ActivitySnapshot, HostCommand, Presentation},
+    activity::{ActivitySnapshot, AlertEndReason, AlertSnapshot, HostCommand, Presentation},
     arbiter::Owner,
     layout::{Identity, Layout, NodeId, Paint, Primitive},
     prefs::{PrefsInput, PrefsNode, PrefsPage, SettingValue},
     stage::{StageEvent, TextEdit},
     theme::palette::{Role, SurfaceId},
-    view::{Color, EditorEvent, Rect, SymbolId},
+    view::{Color, EditorEvent, Rect, Size, SymbolId},
 };
 use island_script::{PluginEvent, PluginHost, UnloadResult, package};
 use prefs::page;
@@ -305,13 +305,18 @@ unread_only = false
 const MOCK: &str = r#"
 local native, ready, tick, pending, value, copied, fail = require "island.mail"
 local seen, sent, job_done, categories = {}, nil, false
-local after, expire_sent, attempts = island.after, nil, 0
+local expand, opened = island.expand
+island.expand = function(act)
+    expand(act)
+    opened = act.state.inbox.current.key
+end
+local after, expires, attempts = island.after, {}, 0
 -- 手动推进页内回执，旧计时器必须在切页或重写前取消。
 island.after = function(ms, fn)
-    if ms ~= 2000 then return after(ms, fn) end
-    assert(not expire_sent)
-    expire_sent = fn
-    return { cancel = function() assert(expire_sent == fn); expire_sent = nil end }
+    if ms ~= 2000 and ms ~= 1500 then return after(ms, fn) end
+    assert(not expires[ms])
+    expires[ms] = fn
+    return { cancel = function() assert(expires[ms] == fn); expires[ms] = nil end }
 end
 local on = island.on
 island.on = function(name, fn)
@@ -326,7 +331,6 @@ end
 island.secrets.has = function(key) return key == "slot" end
 island.secrets.get = function(key) assert(key == "slot"); return "test-only" end
 require("island.clipboard").write = function(text)
-    assert(text == "012345")
     if fail then return nil, "busy" end
     copied = text
     return true
@@ -377,11 +381,12 @@ island.on("step", function(command)
     elseif command == "push" then pushed = true; ready()
     elseif command == "mail-send" then job_done = true; ready()
     elseif command == "mail-reject" then job_done = "rejected"; ready()
-    elseif command == "expire sent" then
-        local fn = assert(expire_sent)
-        expire_sent = nil
+    elseif command == "expire sent" or command == "expire copy" then
+        local ms = command == "expire sent" and 2000 or 1500
+        local fn = assert(expires[ms])
+        expires[ms] = nil
         fn()
-    elseif command == "no sent timer" then assert(not expire_sent)
+    elseif command == "no sent timer" then assert(not expires[2000])
     elseif command == "unsent" then assert(attempts == 0)
     elseif command:match("^sent lines ") then
         assert(command == "sent lines " .. attempts)
@@ -413,8 +418,9 @@ island.on("step", function(command)
     elseif command == "retry" then assert(not copied and not pending); fail = false
     elseif command == "copied" then assert(copied == "012345" and pending == "11 7")
     elseif command == "local copy" then assert(copied == "012345" and not pending)
-    elseif command == "writing" then assert(pending == "10 7")
-    elseif command == "writing after dismiss" then assert(pending == "12 7")
+    elseif command:match("^body copied ") then assert(command == "body copied " .. copied and not pending)
+    elseif command:match("^opened ") then assert(command == "opened " .. opened and not copied)
+    elseif command:match("^mark ") then assert(command == "mark " .. pending and not copied)
     elseif command == "idle" then assert(not pending)
     elseif command == "refreshing" then assert(pending == true)
     elseif command:match("^categories ") then assert(command == "categories " .. categories and pending == true)
@@ -432,7 +438,7 @@ island.on("step", function(command)
                 local reply = code and tonumber(uid) == 10
                 value[#value + 1] = {uid = tonumber(uid), unread = not seen[key], time = 1700000000,
                     sender = "示例", address = "demo@example.org", recipient = "alias@qq.com",
-                    subject = code and "登录" or "普通邮件", body = code and "验证码 " .. code or "普通正文", code = code,
+                    subject = code and "登录" or "普通邮件", body = code and "验证码 " .. code or "普通正文\n第二行 🌿", code = code,
                     reply_to = reply and "reply@example.org" or "",
                     message_id = reply and "<m10@example.org>" or "",
                     references = reply and "<root@example.org>" or ""}
@@ -593,13 +599,179 @@ fn refreshing_inbox(host: &PluginHost) -> Layout {
     let home = inbox_view(activity(&step(host, "10 7")), Some(*QQ_LOGO), true);
     assert!(has_code(&home));
     assert!(matches!(&button(&home, "open:a:7:10").paint, Paint::Button(b) if b.plain));
-    step(host, "tick");
-    home
+    click(host, &home, "refresh");
+    let loading = expanded(&activity(&step(host, "refreshing")).views);
+    assert!(has(&loading, "正在收信") && has(&loading, "全部已读"));
+    loading
 }
 
 fn open_during_refresh(host: &PluginHost) -> Layout {
     click(host, &refreshing_inbox(host), "open:a:7:10");
     inbox_view(activity(&step(host, "refreshing")), Some(*QQ_LOGO), false)
+}
+
+fn alert(commands: &[HostCommand]) -> &AlertSnapshot {
+    commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            HostCommand::Alert(a) => Some(a.as_ref()),
+            _ => None,
+        })
+        .expect("缺少新邮件通知")
+}
+
+fn open_banner(host: &PluginHost, mail: &str, key: &str) -> Layout {
+    step(host, "tick");
+    let fresh = step(host, mail);
+    let a = alert(&fresh);
+    assert!(a.clickable);
+    assert!(host.route(StageEvent::AlertEnded(
+        a.id.clone(),
+        a.revision,
+        AlertEndReason::Activated(1)
+    )));
+    let opened = step(host, &format!("opened {key}"));
+    let detail = expanded(&activity(&opened).views);
+    button(&detail, &format!("reply:{key}"));
+    button(&detail, &format!("forward:{key}"));
+    detail
+}
+
+#[test]
+fn mail_banner_opens_the_notified_message_and_keeps_copy_separate() {
+    let Some(f) = files(ACCOUNT, MOCK) else {
+        return;
+    };
+    let mut host = f.start();
+    step(&host, " 7");
+    for (mail, key, body) in [
+        ("m10 7", "a:7:10", "普通正文\n第二行 🌿"),
+        ("m12,11,m10 7", "a:7:11", "验证码 012345"),
+    ] {
+        let detail = open_banner(&host, mail, key);
+        assert!(
+            detail
+                .primitives
+                .iter()
+                .any(|p| matches!(&p.paint, Paint::ScrollText(t) if t.content.as_ref() == body))
+        );
+        step(&host, mail);
+        click(&host, &detail, "back");
+        step(&host, "idle");
+    }
+    assert_eq!(host.unload("mail"), UnloadResult::Exited);
+}
+
+#[test]
+fn opening_mail_from_a_banner_returns_to_the_draft() {
+    let Some(f) = files(ACCOUNT, MOCK) else {
+        return;
+    };
+    let mut host = f.start();
+    let home = step(&host, " 7");
+    click(&host, &expanded(&activity(&home).views), "compose");
+    let draft = step(&host, "receipt");
+    set_draft_field(
+        &mut host,
+        activity(&draft),
+        "body",
+        "待续",
+        EditorEvent::Commit,
+    );
+    let detail = open_banner(&host, "m10 7", "a:7:10");
+    assert!(has(&detail, "普通邮件"));
+    click(&host, &detail, "back");
+    assert_eq!(editor_text(activity(&step(&host, "mark 10 7"))), "待续");
+    step(&host, "m10 7");
+    // 直接回复另一封邮件则用新回复替换原稿。
+    let detail = open_banner(&host, "11,m10 7", "a:7:11");
+    click(&host, &detail, "reply:a:7:11");
+    let reply = step(&host, "mark 11 7");
+    assert!(has(&expanded(&activity(&reply).views), "回复邮件"));
+    assert_eq!(editor_text(activity(&reply)), "");
+    assert_eq!(host.unload("mail"), UnloadResult::Exited);
+}
+
+#[test]
+fn banner_actions_mark_only_one_message_or_dismiss_locally_without_opening() {
+    let Some(f) = files(ACCOUNT, MOCK) else {
+        return;
+    };
+    let mut host = f.start();
+    step(&host, "m9 7");
+    step(&host, "tick");
+    let fresh = step(&host, "m10,m9 7");
+    let a = alert(&fresh);
+    let banner = expanded(&a.views);
+    let mark = circle_rect(&banner, "read:a:7:10");
+    assert!(mark.right() < circle_rect(&banner, "dismiss:a:7:10").x);
+    press(&host, Owner::Alert(a.id.clone()), &banner, "read:a:7:10");
+    let marked = step(&host, "mark 10 7");
+    let list = inbox_view(activity(&marked), Some(*QQ_LOGO), true);
+    button(&list, "open:a:7:10");
+    assert!(!list.buttons().any(|p| {
+        matches!(&p.paint, Paint::Button(b) if b.accessible_name.as_deref() == Some("标为已读"))
+    }));
+    assert_eq!(unread_dots(&list), 2);
+    step(&host, "m10,m9 7");
+    step(&host, "tick");
+    let fresh = step(&host, "w11,m10,m9 7");
+    let a = alert(&fresh);
+    let banner = expanded(&a.views);
+    circle_rect(&banner, "read:a:7:11");
+    assert!(button(&banner, "copy:a:7:11").rect.width >= 115.);
+    press(&host, Owner::Alert(a.id.clone()), &banner, "dismiss:a:7:11");
+    let closed = step(&host, "idle");
+    let list = inbox_view(activity(&closed), Some(*QQ_LOGO), true);
+    assert!(!has(&list, "WWWWWWW1"));
+    click(&host, &list, "read:all:0");
+    assert!(!activity(&step(&host, "mark 9 7")).active);
+    assert_eq!(host.unload("mail"), UnloadResult::Exited);
+}
+
+#[test]
+fn mark_all_reads_the_list_across_pages_and_leaves_later_mail_unread() {
+    let Some(f) = files(ACCOUNT, MOCK) else {
+        return;
+    };
+    let mut host = f.start();
+    step(&host, "m9 7");
+    step(&host, "tick");
+    let fresh = step(&host, "11,m10,m9 7");
+    let home = expanded(&activity(&fresh).views);
+    assert_eq!(home.size, Size::new(520., 280.));
+    assert!(has(&home, "全部已读"));
+    click(&host, &home, "read:all:0");
+    let cleared = step(&host, "mark 11 7");
+    assert!(!activity(&cleared).active);
+    assert!(cleared.iter().any(|c| matches!(c, HostCommand::Dismiss(_))));
+    // 新信在上一封的回执中到达，不能加入已点击的那批。
+    let arrived = step(&host, "m12,11,m10,m9 7");
+    assert!(activity(&arrived).active && alert(&arrived).clickable);
+    for uid in [9, 10] {
+        step(&host, &format!("mark {uid} 7"));
+        step(&host, "m12,11,m10,m9 7");
+    }
+    step(&host, "idle");
+
+    // 每页三封，末页只排第 16 封；第 17 封不随这一批提交。
+    step(&host, "tick");
+    let full = step(
+        &host,
+        "28,27,26,25,24,23,22,21,20,19,18,17,16,15,14,13,m12 7",
+    );
+    let list = expanded(&activity(&full).views);
+    for (uid, y) in [(28, 100.), (27, 156.), (26, 212.)] {
+        let row = button(&list, &format!("open:a:7:{uid}"));
+        assert_eq!((row.page, row.rect.y, row.rect.height), (Some(0), y, 48.));
+    }
+    assert_eq!(button(&list, "open:a:7:25").page, Some(1));
+    assert_eq!(button(&list, "open:a:7:13").page, Some(5));
+    click(&host, &list, "read:all:0");
+    let rest = step(&host, "mark 28 7");
+    assert!(activity(&rest).active);
+    assert_eq!(unread_dots(&expanded(&activity(&rest).views)), 1);
+    assert_eq!(host.unload("mail"), UnloadResult::Exited);
 }
 
 #[test]
@@ -637,21 +809,58 @@ fn reading_during_refresh_survives_collapse_and_reopen_or_reports_denial() {
     // 收起后收到的旧快照不能恢复红点，服务器明确拒绝写入才恢复。
     assert!(host.send("mail", PluginEvent::Presentation("inbox".into(), None)));
     assert!(!activity(&step(&host, "10 7")).active);
-    step(&host, "writing");
+    step(&host, "mark 10 7");
     let denied = inbox_view(activity(&step(&host, "mark_read")), Some(*QQ_LOGO), true);
-    assert!(has(&denied, "无法同步已读"));
+    assert!(has(&denied, "无法同步已读") && has(&denied, "全部已读"));
 
     // 重连后立即阅读并返回，再重建会话，确认已读来自服务器。
     step(&host, "tick");
     let home = expanded(&activity(&step(&host, "10 7")).views);
     click(&host, &home, "open:a:7:10");
-    let header = expanded(&activity(&step(&host, "writing")).views);
+    let header = expanded(&activity(&step(&host, "mark 10 7")).views);
     click(&host, &header, "back");
     assert!(!activity(&step(&host, "10 7")).active);
     step(&host, "tick");
     step(&host, "timeout");
     step(&host, "tick");
     assert!(!activity(&step(&host, "10 7")).active);
+    assert_eq!(host.unload("mail"), UnloadResult::Exited);
+}
+
+#[test]
+fn copy_body_is_only_in_detail_and_separate_from_copying_the_code() {
+    let Some(f) = files(ACCOUNT, MOCK) else {
+        return;
+    };
+    let mut host = f.start();
+    let list = inbox_view(activity(&step(&host, "11,m10 7")), Some(*QQ_LOGO), true);
+    assert!(!has(&list, "复制正文"));
+    assert!(button(&list, "copy:a:7:11").rect.right() < button(&list, "dismiss:a:7:11").rect.x);
+    click(&host, &list, "open:a:7:10");
+    let detail = expanded(&activity(&step(&host, "11,m10 7")).views);
+    assert!(has(&detail, "复制正文"));
+    step(&host, "busy");
+    click(&host, &detail, "copy-body:a:7:10");
+    let failed = expanded(&activity(&step(&host, "retry")).views);
+    assert!(has(&failed, "复制失败"));
+    click(&host, &failed, "copy-body:a:7:10");
+    let copied = step(&host, "body copied 普通正文\n第二行 🌿");
+    assert!(has(&expanded(&activity(&copied).views), "已复制"));
+    let detail = expanded(&activity(&step(&host, "expire copy")).views);
+    assert!(has(&detail, "复制正文"));
+    click(&host, &detail, "back");
+    let list = expanded(&activity(&step(&host, "idle")).views);
+    assert!(!has(&list, "复制正文"));
+
+    click(&host, &list, "open:a:7:11");
+    let detail = expanded(&activity(&step(&host, "11,m10 7")).views);
+    assert!(has_code(&detail) && has(&detail, "复制正文"));
+    click(&host, &detail, "copy-body:a:7:11");
+    let copied = step(&host, "body copied 验证码 012345");
+    let detail = expanded(&activity(&copied).views);
+    assert!(has(&detail, "已复制") && has(&detail, "回复"));
+    click(&host, &detail, "copy:a:7:11");
+    assert!(feedback_title(&step(&host, "local copy"), "验证码已复制"));
     assert_eq!(host.unload("mail"), UnloadResult::Exited);
 }
 
@@ -682,13 +891,8 @@ fn copy_and_recover_without_replaying_old_codes() {
     assert!(silent("10 7").is_empty());
     step(&host, "refreshing");
     let fresh = step(&host, "11 7");
-    let alert = fresh
-        .iter()
-        .find_map(|cmd| match cmd {
-            HostCommand::Alert(a) if &*a.channel == "code" => Some(a),
-            _ => None,
-        })
-        .unwrap();
+    let alert = alert(&fresh);
+    assert_eq!(&*alert.channel, "code");
     let banner = expanded(&alert.views);
     assert!(has_code(&banner) && alert.clickable);
     step(&host, "busy");
@@ -778,34 +982,37 @@ fn code_only_silences_ordinary_mail_and_keeps_reads_local_across_restarts() {
     click(&host, &quiet, "copy:a:7:9");
     assert!(!activity(&step(&host, "local copy")).active);
 
-    // 同批最新的普通信不遮挡验证码。复制后服务器持续返回未读，也不能再亮红点。
+    // 同批最新的普通信不遮挡验证码。复制和全部已读都只清除本机红点。
     step(&host, "tick");
-    let mixed = step(&host, "m14,13 7");
+    let mixed = step(&host, "m15,14,13 7");
     assert!(alerts(&mixed, "code") && !alerts(&mixed, "newmail"));
     assert!(activity(&mixed).active);
     let mixed_view = expanded(&activity(&mixed).views);
     assert!(has_code(&mixed_view) && !has(&mixed_view, "普通邮件"));
     click(&host, &mixed_view, "copy:a:7:13");
-    assert!(!activity(&step(&host, "local copy")).active);
+    let remaining = step(&host, "local copy");
+    assert!(activity(&remaining).active);
+    click(&host, &expanded(&activity(&remaining).views), "read:all:0");
+    assert!(!activity(&step(&host, "idle")).active);
     step(&host, "tick");
-    assert!(step(&host, "m14,13 7").is_empty());
+    assert!(step(&host, "m15,14,13 7").is_empty());
     silent(&settings(&host, false));
     assert_eq!(host.unload("mail"), UnloadResult::Exited);
     drop(host);
 
     let mut host = f.start();
-    silent(&step(&host, "m14,13 7"));
+    silent(&step(&host, "m15,14,13 7"));
     step(&host, "tick");
-    let next = step(&host, "m15,m14 7");
+    let next = step(&host, "m16,m15 7");
     assert!(activity(&next).active && alerts(&next, "newmail"));
     assert_eq!(host.unload("mail"), UnloadResult::Exited);
     drop(host);
 
     // 重启首轮漏掉最高 UID，稍后补回时仍应显示未读，但不能再弹一次。
     let mut host = f.start();
-    assert!(!activity(&step(&host, "m14 7")).active);
+    assert!(!activity(&step(&host, "m15 7")).active);
     step(&host, "tick");
-    let restored = step(&host, "m15,m14 7");
+    let restored = step(&host, "m16,m15 7");
     assert!(activity(&restored).active && !alerts(&restored, "newmail"));
     assert_eq!(host.unload("mail"), UnloadResult::Exited);
 }
@@ -836,6 +1043,12 @@ accounts = [{ id = "a", provider = "qq", email = "test@qq.com", password = "slot
     );
     let hidden = inbox_view(activity(&after), Some(*QQ_LOGO), false);
     assert!(!has_code(&hidden));
+    assert_eq!(hidden.size, Size::new(520., 84.));
+    assert!(has(&hidden, "全部已读"));
+    assert!(hidden.primitives.iter().any(|p| {
+        p.id == NodeId::Stable(Identity::Key("read:all:0".into()))
+            && matches!(&p.paint, Paint::Button(b) if b.disabled)
+    }));
     step(&host, "tick");
     assert!(step(&host, "11 7").is_empty());
     assert_eq!(host.unload("mail"), UnloadResult::Exited);
@@ -852,13 +1065,9 @@ accounts = [{ id = "a", provider = "qq", email = "test@qq.com", password = "slot
     // 刷新占用连接时先阅读再关闭通知，不能取消已排队的阅读同步。
     step(&host, "tick");
     let fresh = step(&host, "w12 7");
-    let banner = fresh
-        .iter()
-        .find_map(|cmd| match cmd {
-            HostCommand::Alert(a) if &*a.channel == "code" => Some(expanded(&a.views)),
-            _ => None,
-        })
-        .unwrap();
+    let a = alert(&fresh);
+    assert_eq!(&*a.channel, "code");
+    let banner = expanded(&a.views);
     assert!(button(&banner, "copy:a:7:12").rect.width >= 115.);
     step(&host, "tick");
     click(&host, &expanded(&activity(&fresh).views), "open:a:7:12");
@@ -871,7 +1080,7 @@ accounts = [{ id = "a", provider = "qq", email = "test@qq.com", password = "slot
     let hidden = step(&host, "refreshing");
     assert!(!has(&expanded(&activity(&hidden).views), "WWWWWWW1"));
     step(&host, "w12 7");
-    step(&host, "writing after dismiss");
+    step(&host, "mark 12 7");
     step(&host, "w12 7");
     assert_eq!(host.unload("mail"), UnloadResult::Exited);
 }
@@ -940,12 +1149,16 @@ accounts = [
     let batch = step(&host, "ready");
     let mut list = inbox_view(activity(&batch), None, true);
     assert!(!has(&list, "封未读"));
-    let toolbar = ["next", "compose", "refresh", "settings"].map(|key| circle_rect(&list, key));
+    let [next, compose, refresh, settings] =
+        ["next", "compose", "refresh", "settings"].map(|key| circle_rect(&list, key));
+    let all = button(&list, "read:all:0").rect;
+    assert_eq!((all.width, all.height), (96., 36.));
+    let toolbar = [next, all, compose, refresh, settings];
     assert_eq!(
-        toolbar[3].right(),
+        settings.right(),
         circle_rect(&list, "dismiss:1:1:1").right()
     );
-    let gap = toolbar[3].x - toolbar[2].right();
+    let gap = settings.x - refresh.right();
     assert!(gap > 0.);
     for pair in toolbar.windows(2) {
         assert_eq!(pair[1].x - pair[0].right(), gap);
@@ -966,6 +1179,11 @@ accounts = [
         list = inbox_view(activity(&step(&host, "next")), logo, true);
     }
     assert!(has(&list, "收件箱"));
+    // 切到第一个账号后，全部已读只处理该账号的 UID 1。
+    click(&host, &list, "next");
+    let selected = expanded(&activity(&step(&host, "next")).views);
+    click(&host, &selected, "read:all:1");
+    let list = inbox_view(activity(&step(&host, "read")), netease, false);
     click(&host, &list, "open:1:1:1");
     let detail = expanded(&activity(&step(&host, "read")).views);
     assert!(has(&detail, "a@163.com") && has(&detail, "收件人"));
@@ -1318,6 +1536,8 @@ fn island_detail_opens_reply_and_forward_composers() {
     click(&host, &header, "reply:a:7:10");
     let reply = activity(&step(&host, "receipt")).clone();
     let reply_view = expanded(&reply.views);
+    assert_eq!(header.size, Size::new(520., 280.));
+    assert_eq!(reply_view.size, header.size);
     // 回复已填好收件人和主题，直接编辑空白正文。
     assert!(has(&reply_view, "回复邮件"), "{reply:?}");
     assert!(has(&reply_view, "编辑正文") && has(&reply_view, "Ctrl+Enter 发送"));
@@ -1344,7 +1564,7 @@ fn island_detail_opens_reply_and_forward_composers() {
     assert!(button(&reply_view, "draft-field-bcc").rect.right() < send.x);
     assert_eq!(
         (editor_rect.x, editor_rect.width, editor_rect.height),
-        (24., 432., 140.)
+        (24., 472., 160.)
     );
     assert_eq!(editor_field(&reply), "body");
     let reply_text = editor_text(&reply);
@@ -1471,7 +1691,7 @@ fn open_reply(host: &PluginHost) -> ActivitySnapshot {
     present(host, Presentation::Expanded);
     let list = expanded(&activity(&step(host, "10 7")).views);
     click(host, &list, "open:a:7:10");
-    let detail = expanded(&activity(&step(host, "writing")).views);
+    let detail = expanded(&activity(&step(host, "mark 10 7")).views);
     click(host, &detail, "reply:a:7:10");
     activity(&step(host, "unsent")).clone()
 }
@@ -1941,6 +2161,7 @@ fn island_new_mail_sends_from_the_activity() {
     let done = step(&host, "mail-send");
     let home = sent_page(&done);
     button(&home, "compose");
+    assert!(has(&home, "全部已读"));
     assert!(!has(&home, "写邮件"));
     step(&host, "sent new");
     // 同页的收信结果先更新，回执到期后应露出最新状态。
