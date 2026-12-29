@@ -43,9 +43,16 @@ use windows::{Win32::System::LibraryLoader::GetModuleHandleW, core::HSTRING};
 
 fn installation() -> Fixture {
     let files = Fixture::new();
-    fs::copy(
-        "../../plugins/devices/init.lua",
+    // 每个宿主独占含中文的测试目录，禁止访问真实 LOCALAPPDATA 或修改进程环境。
+    let root = files.dir.join("本地数据");
+    fs::create_dir(&root).unwrap();
+    let source = fs::read_to_string("../../plugins/devices/init.lua").unwrap();
+    let lookup = "local base = case_root()";
+    assert_eq!(source.matches(lookup).count(), 1);
+    let local = format!("local base = wide([=[{}]=])", root.display());
+    fs::write(
         files.dir.join("plugins/devices.lua"),
+        source.replace(lookup, &local),
     )
     .unwrap();
     files
@@ -201,10 +208,21 @@ island.every = function(ms, fn)
 end
 island.log.warn = function(...) record(table.concat({...}, " ")); warn(...) end
 return {
-  list = function(refresh)
+  list = function(refresh, priority, monitor_case)
+    if priority then assert(refresh); record("priority") end
     record(refresh and "list" or "cached")
+    if refresh then
+      assert(type(monitor_case) == "boolean")
+      data.monitor_case = monitor_case
+      if data.track_monitor then record("monitor " .. tostring(monitor_case)) end
+    end
     if not data.rows then return nil, "fixture list failure" end
     return data.rows
+  end,
+  poll_cases = function()
+    local cases = data.cases
+    data.cases = nil
+    return cases or {}
   end,
   watch = function(event)
     record("watch " .. (event or "island.devices"))
@@ -731,6 +749,65 @@ fn arbiter_replaces_a_hovered_banner_with_a_peek_and_honors_the_reconnection_lev
     assert_eq!(arbiter.decision().expanded(Anchor::Dock), Some(&banner));
     assert_eq!(arbiter.next_deadline(), Some(now + PROMINENT_MAX_DURATION));
     assert_eq!(arbiter.drain_notices().next(), None);
+}
+
+#[test]
+fn x5_removal_from_case_retries_once_without_periodic_refresh_or_reload() {
+    let devices = Devices::configured("auto_refresh=false\nnotify_connect=false");
+    devices.settled();
+    devices.changed(r#"
+        s.rows={{id="x5",name="EDIFIER X5 Pro",kind="headphones",bluetooth=true,connected=true,battery=80}}
+        s.events={s.rows[1]}
+    "#);
+    devices.settled();
+    let attempts = || devices.trace().matches("priority\nlist\n").count();
+    assert_eq!(attempts(), 1);
+    devices.battery_received();
+    assert!(devices.trace().contains("after 2500\n"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while attempts() < 2 {
+        assert!(Instant::now() < deadline, "出仓后没有自动补采");
+        devices.settled();
+    }
+    devices.battery_received();
+    assert_eq!(devices.trace().matches("after 2500\n").count(), 1);
+    assert_eq!(attempts(), 2);
+    assert!(!devices.trace().contains("every "));
+    // 音频容器仍在线，蓝牙端点稍后才可查询。补采不发第二次连接提醒。
+    devices.post("island.devices.classic_ready", None);
+    assert!(devices.settled().is_empty());
+    assert_eq!(attempts(), 3);
+    devices.data("s.rows[1].battery=75; s.rows[1].parts={left={battery=75},right={battery=86}}");
+    devices.post("island.devices.battery", None);
+    let snapshot = next_battery(&devices.host);
+    let v = &snapshot.views;
+    check_part_readings(
+        &layout::expanded(v, v.expanded.size, 1920., &Monospace),
+        "x5",
+        Some(75),
+        [Some(75), Some(86), None],
+        [false; 3],
+    );
+}
+
+#[test]
+fn x5_recovery_is_cancelled_by_a_reading_disconnect_and_unload() {
+    let mut devices = Devices::configured("auto_refresh=false");
+    devices.settled();
+    let missing = r#"s.rows={{id="x5",name="EDIFIER X5 Pro",kind="headphones",bluetooth=true,connected=true,battery=80}}"#;
+    for next in ["s.rows[1].parts={left={battery=75}}", "s.rows={}"] {
+        devices.data(missing);
+        devices.battery_received();
+        devices.data(next);
+        devices.battery_received();
+    }
+    devices.data(missing);
+    devices.battery_received();
+    assert_eq!(devices.host.unload("devices"), UnloadResult::Exited);
+    let trace = devices.trace();
+    assert_eq!(trace.matches("after 2500\n").count(), 3);
+    assert_eq!(trace.matches("cancel timer\n").count(), 3);
+    assert!(!trace.contains("priority"));
 }
 
 #[test]
@@ -1306,6 +1383,7 @@ fn editable_mouse() -> Fixture {
         island.on("fixture.charge", function() level = 64 end)
         return {
             list = function() return {{id="m", name="Mouse", kind="mouse", battery=level}} end,
+            poll_cases = function() return {} end,
             watch = function() return {cancel=function() end} end,
         }
     "#,
@@ -1831,6 +1909,17 @@ fn check_part_readings(
     expected: [Option<u8>; 3],
     charging: [bool; 3],
 ) {
+    check_split_readings(layout, id, total, expected, charging, false);
+}
+
+fn check_split_readings(
+    layout: &Layout,
+    id: &str,
+    total: Option<u8>,
+    expected: [Option<u8>; 3],
+    charging: [bool; 3],
+    previous_case: bool,
+) {
     let by_key = |key: &str| {
         placed(layout, Slot::Bottom).find(|p| p.id == NodeId::Stable(Identity::Key(key.into())))
     };
@@ -1872,7 +1961,16 @@ fn check_part_readings(
             run.text.content.as_ref(),
             level.map_or_else(|| "--".to_owned(), |n| format!("{n}%"))
         );
-        assert_eq!(run.text.color, Some(tone(level)));
+        let previous = get("previous");
+        assert_eq!(previous.is_some(), previous_case && part == "case");
+        assert_eq!(
+            run.text.color,
+            Some(if previous.is_some() {
+                Color::semantic(Role::Secondary)
+            } else {
+                tone(level)
+            })
+        );
         let label = get("label").unwrap();
         match &label.paint {
             Paint::Text(t) if part != "case" => assert_eq!(t.text.content.as_ref(), ["L", "R"][i]),
@@ -1896,7 +1994,18 @@ fn check_part_readings(
         );
         let bolt = bolt_rect(layout, Slot::Bottom, &format!("part:bolt:{part}:{id}"));
         assert_eq!(bolt.is_some(), charging[i]);
-        let label_end = if let Some(bolt) = bolt {
+        let label_end = if let Some(previous) = previous {
+            assert!(bolt.is_none());
+            assert!(
+                matches!(&previous.paint, Paint::Text(t) if t.text.content.as_ref() == "上次"
+                && t.text.color == Some(Color::semantic(Role::Secondary)))
+            );
+            assert!(
+                previous.rect.x >= label.rect.right() && previous.rect.y >= value.rect.bottom()
+            );
+            assert!(previous.rect.right() - label.rect.x <= 38.);
+            previous.rect.right()
+        } else if let Some(bolt) = bolt {
             assert!(bolt.x >= label.rect.right() && bolt.y >= value.rect.bottom());
             bolt.right()
         } else {
@@ -1971,6 +2080,19 @@ fn earbuds_and_headsets_keep_distinct_icons_in_the_same_panel() {
             "Headphones",
         ),
         ("真无线耳机", "WH-1000XM5", "headphones", "Headphones"),
+        (
+            "EDIFIER X5 Pro",
+            "EDIFIER W820NB",
+            "headphones",
+            "Headphones",
+        ),
+        ("edifier-x5-pro", "POCO X5 Pro", "bluetooth", "Bluetooth"),
+        (
+            "漫步者X5PRO",
+            "EDIFIER X5 Pro Max",
+            "bluetooth",
+            "Bluetooth",
+        ),
         ("自定义名称", "蓝牙设备", "bluetooth", "Bluetooth"),
     ] {
         devices.data(&format!(
@@ -2028,6 +2150,545 @@ fn earbuds_and_headsets_keep_distinct_icons_in_the_same_panel() {
             check_device_icon(&minimal, "buds", None);
         }
     }
+}
+
+#[test]
+fn edifier_bd01_shows_real_split_levels_and_falls_back_to_windows() {
+    let devices = Devices::new(Startup::WatchError);
+    devices.settled();
+    devices.data(
+        r#"s.rows = {{
+            id="bd01", name="EDIFIER X5 Pro", kind="headphones", bluetooth=true, connected=true,
+            battery=74, parts={left={battery=74},right={battery=86}}
+        }}"#,
+    );
+    let panel = || {
+        devices.post("island.devices.battery", None);
+        let snapshot = next_battery(&devices.host);
+        let views = &snapshot.views;
+        let panel = layout::expanded(views, views.expanded.size, 1920., &Monospace);
+        check_device_icon(&panel, "bd01", None);
+        panel
+    };
+    check_part_readings(
+        &panel(),
+        "bd01",
+        Some(74),
+        [Some(74), Some(86), None],
+        [false; 3],
+    );
+    devices.data("s.rows[1].parts=nil; s.rows[1].battery=90");
+    check_text(
+        &panel(),
+        Slot::Bottom,
+        "90%",
+        TextStyle::Kpi,
+        adaptive(Color::SEMANTIC_POSITIVE),
+    );
+}
+
+fn check_total_and_previous_case(layout: &Layout, id: &str, total: u8, case: Option<u8>) {
+    let field = |key: &str| {
+        let key = format!("{key}:{id}");
+        placed(layout, Slot::Bottom)
+            .find(|p| p.id == NodeId::Stable(Identity::Key(key.as_str().into())))
+    };
+    let reading = field("battery").unwrap();
+    assert!(matches!(&reading.paint, Paint::Text(t)
+        if t.text.content.as_ref() == format!("{total}%") && t.text.style == TextStyle::Kpi));
+    for side in ["left", "right"] {
+        assert!(field(&format!("part:value:{side}")).is_none());
+        assert!(field(&format!("part:label:{side}")).is_none());
+    }
+    assert!(field("part:bolt:case").is_none());
+    for key in ["part:value:case", "part:previous:case", "part:label:case"] {
+        assert_eq!(field(key).is_some(), case.is_some(), "{key}");
+    }
+    if let Some(level) = case {
+        let value = field("part:value:case").unwrap();
+        let note = field("part:previous:case").unwrap();
+        let icon = field("part:label:case").unwrap();
+        let divider = field("part:divider:case").unwrap();
+        assert!(reading.rect.right() <= divider.rect.x && divider.rect.right() <= value.rect.x);
+        assert!(value.rect.bottom() <= note.rect.y && icon.rect.right() <= note.rect.x);
+        for (node, expected) in [(value, format!("{level}%")), (note, "上次".into())] {
+            assert!(matches!(&node.paint, Paint::Text(t)
+                if t.text.content.as_ref() == expected && t.text.color == Some(Color::semantic(Role::Secondary))));
+        }
+    }
+}
+
+#[test]
+fn edifier_case_memory_refreshes_the_panel_and_preferences_even_at_the_same_level() {
+    let devices = Devices::new(Startup::WatchError);
+    devices.settled();
+    let session = devices
+        .host
+        .router()
+        .open_preferences("devices")
+        .unwrap()
+        .unwrap();
+    let refresh = || {
+        let commands = devices.battery_received();
+        let Some(HostCommand::Upsert(snapshot)) = commands.into_iter().find(battery_command) else {
+            panic!("仓电量或来源变化后没有更新设备卡片")
+        };
+        let page = prefs::page(&session);
+        let (items, _) = forms::collection(&page);
+        let subtitle = items[0].subtitle.as_ref().unwrap().to_string();
+        let v = &snapshot.views;
+        let expanded = layout::expanded(v, v.expanded.size, 1920., &Monospace);
+        (snapshot, expanded, subtitle)
+    };
+    let check = |left: u8, right: u8, case: u8, previous: bool, charging: bool| {
+        let (snapshot, panel, subtitle) = refresh();
+        let total = left.min(right);
+        check_compact_readings(&snapshot, 1, &[&format!("{total}%")]);
+        check_split_readings(
+            &panel,
+            "buds",
+            Some(total),
+            [Some(left), Some(right), Some(case)],
+            [false, false, charging],
+            previous,
+        );
+        let source = if previous { "上次 " } else { "" };
+        let state = if charging { " 充电" } else { "" };
+        assert!(
+            subtitle.ends_with(&format!(
+                "左 {left}% · 右 {right}% · 盒 {source}{case}%{state}）"
+            )),
+            "{subtitle}"
+        );
+    };
+    devices.data(
+        r#"s.rows = {{
+        id="buds", name="EDIFIER X5 Pro", kind="headphones", bluetooth=true, connected=true,
+        battery=68, parts={left={battery=68},right={battery=78},case={battery=76}}
+    }}"#,
+    );
+    check(68, 78, 76, false, false);
+    devices.data("s.rows[1].battery=74; s.rows[1].parts={left={battery=74}, right={battery=86}}");
+    check(74, 86, 76, true, false);
+    devices.data("s.rows[1].parts.case={battery=76}");
+    check(74, 86, 76, false, false);
+    // 更低的盒电量不影响胶囊。记忆只保留百分比，不能沿用充电标记。
+    devices.data("s.rows[1].parts.case={battery=12, charging=true}");
+    check(74, 86, 12, false, true);
+    devices.data("s.rows[1].parts.case={battery=0}");
+    check(74, 86, 12, true, false);
+    devices.data("s.rows[1].battery=90; s.rows[1].parts=nil");
+    let (snapshot, panel, subtitle) = refresh();
+    check_compact_readings(&snapshot, 1, &["90%"]);
+    check_text(
+        &panel,
+        Slot::Bottom,
+        "90%",
+        TextStyle::Kpi,
+        adaptive(Color::SEMANTIC_POSITIVE),
+    );
+    check_total_and_previous_case(&panel, "buds", 90, Some(12));
+    assert_eq!(subtitle, "真无线耳机 · 90%（盒 上次 12%）");
+    devices.data("s.rows[1].battery=66; s.rows[1].parts={left={battery=66},right={battery=77},case={battery=101}}");
+    check(66, 77, 12, true, false);
+}
+
+#[test]
+fn x5_case_notifications_survive_immediate_disconnect_without_manual_refresh() {
+    let devices = Devices::new(Startup::Ready);
+    devices.settled();
+    let cache = devices
+        .files
+        .dir
+        .join("本地数据/Island/state/devices-x5-case.tsv");
+    let publish = |event, code| {
+        devices.data(code);
+        devices.post(event, None);
+        let snapshot = next_battery(&devices.host);
+        let views = &snapshot.views;
+        layout::expanded(views, views.expanded.size, 320., &Monospace)
+    };
+    let ears = r#"s.rows={{id="buds",name="EDIFIER X5 Pro",kind="headphones",
+        connected=true,battery=75,parts={left={battery=75},right={battery=86}}}}"#;
+    publish("island.devices.battery", ears);
+    let live = publish(
+        "island.devices.parts",
+        "s.rows[1].parts.case={battery=76}; s.cases={buds=76}",
+    );
+    check_part_readings(
+        &live,
+        "buds",
+        Some(75),
+        [Some(75), Some(86), Some(76)],
+        [false; 3],
+    );
+
+    // 最后一条有效回包到达后立刻合盖，收到回执时列表里已经找不到耳机。
+    for (event, level) in [("island.devices.parts", 74), ("island.devices.battery", 71)] {
+        devices.data(&format!(
+            "s.rows={{}}; s.cases=s.monitor_case and {{buds={level}}}"
+        ));
+        devices.post(event, None);
+        assert_eq!(
+            support::next(&devices.host),
+            HostCommand::End(ActivityId::new("devices", "battery"))
+        );
+        let saved = fs::read_to_string(&cache).unwrap();
+        assert!(saved.ends_with(&format!("\t{level}\n")));
+        let resumed = publish("island.devices.battery", ears);
+        check_split_readings(
+            &resumed,
+            "buds",
+            Some(75),
+            [Some(75), Some(86), Some(level)],
+            [false; 3],
+            true,
+        );
+    }
+    // 无变化、相同仓值与无效回包都不能覆盖文件或再次发布读数。
+    let sentinel = format!("{}\n", fs::read_to_string(&cache).unwrap());
+    fs::write(&cache, &sentinel).unwrap();
+    for cases in [
+        "{buds=71}",
+        "{buds=0}",
+        "{buds=101}",
+        "{buds=8.5}",
+        "{buds='88',[' ']=60,[1]=65}",
+    ] {
+        devices.data(&format!("s.cases={cases}"));
+        devices.post("island.devices.parts", None);
+        assert!(devices.settled().is_empty());
+    }
+    assert_eq!(fs::read_to_string(&cache).unwrap(), sentinel);
+    let trace = devices.trace();
+    assert_eq!(trace.lines().filter(|&s| s == "list").count(), 1);
+    assert_eq!(trace.matches("every ").count(), 1);
+    assert!(!trace.contains("after "));
+}
+
+#[test]
+fn x5_quick_close_saves_a_late_case_when_the_panel_has_already_ended() {
+    let devices = Devices::new(Startup::Ready);
+    devices.settled();
+    let cache = devices
+        .files
+        .dir
+        .join("本地数据/Island/state/devices-x5-case.tsv");
+    let reconnect = || {
+        devices.data(
+            r#"s.rows={{id="buds",name="EDIFIER X5 Pro",kind="headphones",
+            connected=true,battery=74,parts={left={battery=74},right={battery=86}}}}"#,
+        );
+        devices.post("island.devices.battery", None);
+        let snapshot = next_battery(&devices.host);
+        let views = &snapshot.views;
+        layout::expanded(views, views.expanded.size, 320., &Monospace)
+    };
+    let disconnect = || {
+        devices.data("s.rows={}");
+        devices.post("island.devices.battery", None);
+        assert_eq!(
+            support::next(&devices.host),
+            HostCommand::End(ActivityId::new("devices", "battery"))
+        );
+        assert!(devices.settled().is_empty());
+    };
+    reconnect();
+    disconnect();
+    assert!(!cache.exists());
+    // 模拟另一轮事件才交付最后的仓值。此时设备已不在线，不能重新弹出面板。
+    devices.data("s.cases=s.monitor_case and {buds=76}");
+    devices.post("island.devices.parts", None);
+    assert!(devices.settled().is_empty());
+    let saved = fs::read_to_string(&cache).unwrap();
+    assert!(saved.ends_with("\t76\n"));
+    let check = |panel: &Layout| {
+        check_split_readings(
+            panel,
+            "buds",
+            Some(74),
+            [Some(74), Some(86), Some(76)],
+            [false; 3],
+            true,
+        );
+    };
+    check(&reconnect());
+    // 这次合盖完全没有收到仓值。保留上次记录，不能把系统总电量当成仓值。
+    disconnect();
+    check(&reconnect());
+    assert_eq!(fs::read_to_string(&cache).unwrap(), saved);
+    assert_eq!(devices.trace().lines().filter(|&s| s == "list").count(), 1);
+}
+
+#[test]
+fn x5_case_subscription_follows_both_switches_and_stops_on_unload() {
+    let mut devices = Devices::new(Startup::Ready);
+    devices.settled();
+    devices.data("s.track_monitor=true");
+    let configure = |automatic: bool, monitor: bool| {
+        let mut settings = devices.host.plugins()[0].settings.clone();
+        settings.insert("auto_refresh".into(), automatic.into());
+        settings.insert("monitor_case".into(), monitor.into());
+        assert!(
+            devices
+                .host
+                .send("devices", PluginEvent::Settings(settings))
+        );
+        devices.settled();
+    };
+    // 无 X5 时切换开关不应发起采集；首轮枚举迟到时应立即补发最新状态。
+    configure(true, false);
+    assert_eq!(devices.trace().matches("list\n").count(), 1);
+    devices.data(
+        r#"s.rows={{id="buds",name="漫步者 X5-Pro",kind="headphones",
+        battery=75,parts={left={battery=75},right={battery=86}}}}"#,
+    );
+    devices.battery_received();
+    configure(true, true);
+    configure(true, true);
+    configure(false, true);
+    configure(false, false);
+    configure(false, true);
+    configure(true, true);
+    assert_eq!(devices.host.unload("devices"), UnloadResult::Exited);
+    let trace = devices.trace();
+    assert_eq!(
+        trace
+            .lines()
+            .filter(|line| line.starts_with("monitor "))
+            .collect::<Vec<_>>(),
+        [
+            "monitor false",
+            "monitor true",
+            "monitor false",
+            "monitor true"
+        ]
+    );
+    assert_eq!(trace.matches("every 30000\n").count(), 2);
+    assert!(!trace.contains("priority"));
+    assert!(!trace.contains("after "));
+    assert!(trace.ends_with("cancel watch\n"));
+}
+
+#[test]
+fn edifier_case_cache_survives_reload_and_only_changes_on_fresh_values() {
+    let mut devices = Devices::new(Startup::WatchError);
+    devices.settled();
+    let cache = devices
+        .files
+        .dir
+        .join("本地数据/Island/state/devices-x5-case.tsv");
+    const ID: &str = "private-buds-112233445566";
+    let panel = |devices: &Devices, rows: &str| {
+        devices.data(rows);
+        devices.post("island.devices.battery", None);
+        let snapshot = next_battery(&devices.host);
+        let views = &snapshot.views;
+        layout::expanded(views, views.expanded.size, 320., &Monospace)
+    };
+    let reload = |devices: &mut Devices| {
+        let spec = devices.host.plugins()[0].clone();
+        // SAFETY: 只重载本夹具的插件和模拟设备模块，沿用隔离目录及仍然有效的事件句柄。
+        assert_eq!(
+            unsafe { devices.host.reload(spec, None) }.unwrap(),
+            UnloadResult::Exited
+        );
+        devices.settled();
+    };
+    let total =
+        format!(r#"s.rows={{{{id="{ID}",name="EDIFIER X5 Pro",kind="headphones",battery=80}}}}"#);
+    check_total_and_previous_case(&panel(&devices, &total), ID, 80, None);
+    assert!(!cache.exists());
+    panel(
+        &devices,
+        "s.rows[1].parts={left={battery=75},right={battery=86},case={battery=76,charging=true}}",
+    );
+    let saved = fs::read_to_string(&cache).unwrap();
+    let key = saved.strip_suffix("\t76\n").unwrap();
+    assert_eq!(key.len(), 64);
+    assert!(
+        key.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    );
+    assert!(!saved.contains("112233445566"));
+    // 加入无效记录作为哨兵，数值未变时不应覆盖文件。重载时忽略损坏的行。
+    let sentinel = format!("无效行\n{saved}未写完");
+    fs::write(&cache, &sentinel).unwrap();
+    panel(&devices, "s.rows[1].parts.case.charging=false");
+    assert_eq!(fs::read_to_string(&cache).unwrap(), sentinel);
+    reload(&mut devices);
+    check_total_and_previous_case(&panel(&devices, &total), ID, 80, Some(76));
+    let split = panel(
+        &devices,
+        "s.rows[1].battery=75; s.rows[1].parts={left={battery=75},right={battery=86}}",
+    );
+    check_split_readings(
+        &split,
+        ID,
+        Some(75),
+        [Some(75), Some(86), Some(76)],
+        [false; 3],
+        true,
+    );
+    check_total_and_previous_case(
+        &panel(
+            &devices,
+            "s.rows[1].parts=nil; s.rows[1].name='POCO X5 Pro'",
+        ),
+        ID,
+        75,
+        None,
+    );
+    check_total_and_previous_case(
+        &panel(
+            &devices,
+            "s.rows[1].id='other'; s.rows[1].name='漫步者 X5 Pro'",
+        ),
+        "other",
+        75,
+        None,
+    );
+    assert_eq!(fs::read_to_string(&cache).unwrap(), sentinel);
+    fs::write(
+        &cache,
+        format!("{key}\t0\n{key}\t101\n{key}\t12.5\n{key}\t88"),
+    )
+    .unwrap();
+    reload(&mut devices);
+    check_total_and_previous_case(&panel(&devices, &total), ID, 80, None);
+    panel(&devices, "s.rows[1].parts={case={battery=100}}");
+    assert_eq!(fs::read_to_string(&cache).unwrap(), format!("{key}\t100\n"));
+    assert_eq!(fs::read_dir(cache.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
+fn edifier_case_memory_works_when_the_cache_directory_is_unavailable() {
+    let devices = Devices::new(Startup::WatchError);
+    devices.settled();
+    let blocked = devices.files.dir.join("本地数据/Island");
+    fs::write(&blocked, "保留").unwrap();
+    devices.data(
+        r#"s.rows={{id="buds", name="EDIFIER-X5-Pro", kind="headphones",
+        battery=75,parts={left={battery=75},case={battery=76}}}}"#,
+    );
+    devices.post("island.devices.battery", None);
+    next_battery(&devices.host);
+    devices.data("s.rows[1].battery=80; s.rows[1].parts=nil");
+    devices.post("island.devices.battery", None);
+    let snapshot = next_battery(&devices.host);
+    let views = &snapshot.views;
+    let panel = layout::expanded(views, views.expanded.size, 320., &Monospace);
+    check_total_and_previous_case(&panel, "buds", 80, Some(76));
+    assert_eq!(fs::read_to_string(blocked).unwrap(), "保留");
+}
+
+#[test]
+fn edifier_case_memory_stays_with_the_device_id_across_reconnects_and_dense_rows() {
+    let devices = Devices::configured(r#"device_options = [{id="first", name="通勤耳机"}]"#);
+    devices.settled();
+    devices.data(
+        r#"s.rows = {{
+        id="first", name="EDIFIER X5 Pro", kind="headphones", bluetooth=true, connected=true,
+        battery=66, parts={left={battery=66},right={battery=77},case={battery=76}}
+    }}"#,
+    );
+    let panel = || {
+        devices.post("island.devices.battery", None);
+        let snapshot = next_battery(&devices.host);
+        let views = &snapshot.views;
+        layout::expanded(views, views.expanded.size, 320., &Monospace)
+    };
+    check_part_readings(
+        &panel(),
+        "first",
+        Some(66),
+        [Some(66), Some(77), Some(76)],
+        [false; 3],
+    );
+    devices.data(r#"
+        s.rows[1].connected=false
+        s.rows[2]={id="second",name="EDIFIER X5 Pro",kind="headphones",bluetooth=true,connected=true,
+            battery=74,parts={left={battery=74},right={battery=86}}}
+    "#);
+    let check_second = |layout: &Layout| {
+        check_part_readings(
+            layout,
+            "second",
+            Some(74),
+            [Some(74), Some(86), None],
+            [false; 3],
+        );
+    };
+    check_second(&panel());
+    devices.data(
+        r#"
+        s.rows[1].connected=true
+        s.rows[1].parts={left={battery=66}}
+        for i=3,4 do s.rows[i]=row("other"..i,true,"mouse"); s.rows[i].battery=100 end
+    "#,
+    );
+    let dense = panel();
+    check_second(&dense);
+    check_split_readings(
+        &dense,
+        "first",
+        Some(66),
+        [Some(66), None, Some(76)],
+        [false; 3],
+        true,
+    );
+}
+
+#[test]
+fn edifier_x5_pro_keeps_its_kind_and_custom_icon_when_part_readings_disappear() {
+    let devices = Devices::configured(
+        r#"device_options = [
+          { id="buds", name="通勤", icon="keyboard" },
+          { id="other", name="EDIFIER X5 Pro" },
+        ]"#,
+    );
+    devices.data(
+        r#"s.rows = {
+          {id="buds", name="EDIFIER X5 Pro", kind="headphones", bluetooth=true, connected=true,
+           battery=65, parts={left={battery=65},right={battery=80}}},
+          {id="other", name="EDIFIER W820NB", kind="headphones", bluetooth=true, connected=true, battery=90}
+        }"#,
+    );
+    let panel = || {
+        devices.post("island.devices.battery", None);
+        let snapshot = next_battery(&devices.host);
+        let views = &snapshot.views;
+        let expanded = layout::expanded(views, views.expanded.size, 1920., &Monospace);
+        check_device_icon(&expanded, "buds", Some("\u{E765}"));
+        check_device_icon(&expanded, "other", Some("Headphones"));
+        for (key, expected) in [
+            ("row:name:buds", "通勤"),
+            ("row:kind:buds", "真无线耳机"),
+            ("row:name:other", "EDIFIER X5 Pro"),
+            ("row:kind:other", "头戴式耳机"),
+        ] {
+            let field = placed(&expanded, Slot::Bottom)
+                .find(|p| p.id == NodeId::Stable(Identity::Key(key.into())))
+                .unwrap();
+            assert!(matches!(&field.paint, Paint::Text(t) if t.text.content.as_ref() == expected));
+        }
+        expanded
+    };
+    check_part_readings(
+        &panel(),
+        "buds",
+        Some(65),
+        [Some(65), Some(80), None],
+        [false; 3],
+    );
+    devices.data("s.rows[1].parts=nil; s.rows[1].battery=70");
+    check_text(
+        &panel(),
+        Slot::Bottom,
+        "70%",
+        TextStyle::Kpi,
+        adaptive(Color::SEMANTIC_POSITIVE),
+    );
 }
 
 #[test]
@@ -2365,7 +3026,9 @@ fn refresh_settings_persist_and_manual_refresh_reads_devices() {
     )));
     let text = format!("{page:?}");
     assert!(
-        text.contains("auto_refresh") && text.contains("refresh_interval"),
+        text.contains("auto_refresh")
+            && text.contains("refresh_interval")
+            && text.contains("monitor_case"),
         "{text}"
     );
     assert!(text.contains("立即刷新"), "{text}");
@@ -2401,6 +3064,13 @@ fn refresh_settings_persist_and_manual_refresh_reads_devices() {
     forms::press(&session, &page, "立即刷新");
     check_reading(devices.settled(), "60%", true);
     assert!(devices.trace().matches("list\n").count() > before);
+    assert!(devices.trace().contains("priority\nlist\n"));
+    // 另一台设备的订阅通知只更新快照，不能让手动刷新提前完成。
+    let pending = devices.trace().matches("list\n").count();
+    devices.data("s.rows = {row('mouse', true)}; s.rows[1].battery = 59");
+    devices.post("island.devices.parts", None);
+    check_reading(devices.settled(), "59%", true);
+    assert_eq!(devices.trace().matches("list\n").count(), pending);
     devices.data("s.rows = {row('mouse', true)}; s.rows[1].battery = 57");
     let page = check_reading(devices.battery_received(), "57%", false);
 

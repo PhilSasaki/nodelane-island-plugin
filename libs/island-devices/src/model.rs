@@ -65,6 +65,7 @@ impl Kind {
             "入耳",
         ]) || has_word("wf")
             || has_word("wh")
+            || is_edifier_x5_pro(name)
             || words.windows(2).any(|w| w == ["atk", "n9v2"])
             || words.windows(3).any(|w| w == ["atk", "n9", "v2"])
         {
@@ -141,6 +142,15 @@ impl Kind {
             Self::Wireless => "wireless",
         }
     }
+}
+
+pub(crate) fn is_edifier_x5_pro(name: &str) -> bool {
+    // X5 Pro 也是其他品牌的手机型号，须完整匹配品牌和型号。
+    let model = name
+        .bytes()
+        .filter(|&b| !b.is_ascii_whitespace() && !matches!(b, b'-' | b'_'))
+        .map(|b| b.to_ascii_lowercase());
+    model.clone().eq("edifierx5pro".bytes()) || model.eq("漫步者x5pro".bytes())
 }
 
 fn is_xiaomi_phone(words: &[&str]) -> bool {
@@ -334,12 +344,13 @@ impl Inventory {
 
     /// A changed ContainerId can affect both the old and new physical device.
     /// Event action is completely determined by the resulting connected bit.
+    /// 返回 true 表示在线设备的 X5 Pro 经典端点刚就绪，单独补采，不伪造连接事件。
     pub fn change(
         &mut self,
         key: (Source, String),
         endpoint: Option<Endpoint>,
         mut emit: impl FnMut(Device),
-    ) {
+    ) -> bool {
         let new_id = endpoint.as_ref().map(|e| e.physical_id.clone());
         let previous = if let Some(endpoint) = endpoint {
             let previous = self.endpoints.get(&key);
@@ -361,8 +372,9 @@ impl Inventory {
             self.endpoints.remove(&key)
         };
         let Some(snapshot) = &mut self.snapshot else {
-            return;
+            return false;
         };
+        let mut ready = false;
         let old_id = previous.map(|e| e.endpoint.physical_id);
         let new_id = new_id.filter(|id| Some(id) != old_id.as_ref());
         for id in old_id.into_iter().chain(new_id) {
@@ -382,6 +394,11 @@ impl Inventory {
             match (position, after) {
                 (Ok(i), Some(after)) if snapshot[i] == after => {}
                 (Ok(i), Some(after)) if after.connected => {
+                    let before = &snapshot[i];
+                    ready |= after.classic_address.is_some()
+                        && is_edifier_x5_pro(&after.name)
+                        && (before.classic_address != after.classic_address
+                            || !is_edifier_x5_pro(&before.name));
                     Arc::make_mut(snapshot)[i] = after;
                 }
                 (Err(i), Some(after)) if after.connected => {
@@ -396,6 +413,7 @@ impl Inventory {
                 _ => {}
             }
         }
+        ready
     }
 }
 
@@ -588,6 +606,81 @@ mod tests {
         assert_eq!(inventory.online()[0].classic_address, Some(0x102030405060));
         inventory.change(classic, None, |_| {});
         assert_eq!(inventory.online()[0].classic_address, None);
+    }
+
+    #[test]
+    fn x5_classic_ready_after_audio_notifies_once_without_another_connection() {
+        let mut inventory = Inventory::default();
+        for source in Source::ALL {
+            inventory.complete(source);
+        }
+        let mut events = Vec::new();
+        let mut update = |source, id: &str, connected, battery| {
+            inventory.change(
+                (source, id.into()),
+                Some(endpoint("EDIFIER X5 Pro", connected, battery)),
+                |d| events.push(d),
+            )
+        };
+        let classic = "Bluetooth#Bluetooth00:01:02:03:04:05-10:20:30:40:50:60";
+        assert!(!update(Source::Render, "audio", true, None));
+        assert!(!update(Source::Paired, classic, false, Some(80)));
+        assert!(update(Source::Paired, classic, true, Some(80)));
+        assert!(!update(Source::Paired, classic, true, Some(70)));
+        assert!(!update(Source::Paired, classic, false, None));
+        assert!(update(Source::Paired, classic, true, None));
+        assert_eq!(events.len(), 1);
+        assert!(events[0].connected);
+        assert_eq!(
+            inventory.snapshot().unwrap()[0].classic_address,
+            Some(0x102030405060)
+        );
+    }
+
+    #[test]
+    fn edifier_x5_pro_requires_the_full_brand_and_model() {
+        for name in [
+            "EDIFIER X5 Pro",
+            "Edifier-X5-Pro",
+            "edifier x5pro",
+            "漫步者 X5 Pro",
+            "漫步者X5PRO",
+        ] {
+            assert!(is_edifier_x5_pro(name), "{name}");
+            for source in Source::WINRT {
+                assert_eq!(Kind::classify(source, name, ""), Kind::Headphones, "{name}");
+            }
+        }
+        for name in [
+            "X5 Pro",
+            "POCO X5 Pro",
+            "EDIFIER X5",
+            "EDIFIER X5 Pro Max",
+            "漫步者 X5 Pro Plus",
+            "EDIFIER W820NB",
+        ] {
+            assert!(!is_edifier_x5_pro(name), "{name}");
+        }
+        assert_eq!(
+            Kind::classify(Source::Paired, "POCO X5 Pro", "Phone"),
+            Kind::Phone
+        );
+    }
+
+    #[test]
+    fn edifier_x5_pro_keeps_its_kind_and_windows_charge_without_parts() {
+        let mut inventory = Inventory::default();
+        for battery in [None, Some(80)] {
+            inventory.change(
+                (Source::Paired, "aep".into()),
+                Some(endpoint("EDIFIER X5 Pro", true, battery)),
+                |_| {},
+            );
+            let device = &inventory.online()[0];
+            assert_eq!(device.kind.as_str(), "headphones");
+            assert_eq!(device.battery, battery);
+            assert_eq!(device.parts, None);
+        }
     }
 
     #[test]

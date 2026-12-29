@@ -29,7 +29,8 @@ use windows::{
                 GetModuleHandleExW,
             },
             Threading::{
-                CreateEventW, CreateThread, SetEvent, THREAD_CREATION_FLAGS, WaitForSingleObject,
+                CreateEventW, CreateThread, ResetEvent, SetEvent, THREAD_CREATION_FLAGS,
+                WaitForSingleObject,
             },
             WinRT::{RO_INIT_SINGLETHREADED, RoInitialize, RoUninitialize},
         },
@@ -78,6 +79,11 @@ impl Event {
         unsafe { SetEvent(self.handle()) }
     }
 
+    pub fn reset(&self) -> Result<()> {
+        // SAFETY: The Arc owns the manual-reset event throughout the call.
+        unsafe { ResetEvent(self.handle()) }
+    }
+
     pub fn handle(&self) -> HANDLE {
         HANDLE(self.0.as_raw_handle())
     }
@@ -91,15 +97,21 @@ pub(crate) fn dispatch_until(events: &[HANDLE], timeout_ms: u32) -> Result<u32> 
 
 struct Start<F> {
     module: HMODULE,
-    mta: Arc<Mta>,
+    mta: Option<Arc<Mta>>,
     run: F,
 }
 
 unsafe extern "system" fn run_sta<F: FnOnce(Result<()>) + Send + 'static>(arg: *mut c_void) -> u32 {
     // SAFETY: spawn transferred exactly this boxed Start<F> on successful CreateThread.
     let Start { module, mta, run } = *unsafe { Box::from_raw(arg.cast::<Start<F>>()) };
-    // SAFETY: This new thread has never entered a COM apartment.
-    let initialized = unsafe { RoInitialize(RO_INIT_SINGLETHREADED) };
+    // 冷启动的电量采集自行取得 MTA 租约，其他调用复用 VM 已持有的租约。
+    // 两条路径都在 STA 关闭后才释放，避免退出时仍有未完成的 COM 回调。
+    let mta = mta.map_or_else(Mta::acquire, Ok);
+    let initialized = match &mta {
+        // SAFETY: The MTA usage cookie does not initialize this thread's apartment.
+        Ok(_) => unsafe { RoInitialize(RO_INIT_SINGLETHREADED) },
+        Err(error) => Err(error.clone()),
+    };
     let uninitialize = initialized.is_ok();
     let failed = catch_unwind(AssertUnwindSafe(|| run(initialized))).is_err();
     if uninitialize {
@@ -116,7 +128,10 @@ unsafe extern "system" fn run_sta<F: FnOnce(Result<()>) + Send + 'static>(arg: *
 pub(crate) struct Worker(OwnedHandle);
 
 impl Worker {
-    pub fn spawn<F: FnOnce(Result<()>) + Send + 'static>(mta: Arc<Mta>, run: F) -> Result<Self> {
+    pub fn spawn<F: FnOnce(Result<()>) + Send + 'static>(
+        mta: impl Into<Option<Arc<Mta>>>,
+        run: F,
+    ) -> Result<Self> {
         let mut module = HMODULE::default();
         // SAFETY: FROM_ADDRESS interprets this pointer as an address in our DLL.
         unsafe {
@@ -126,7 +141,11 @@ impl Worker {
                 &mut module,
             )
         }?;
-        let start = Box::into_raw(Box::new(Start { module, mta, run }));
+        let start = Box::into_raw(Box::new(Start {
+            module,
+            mta: mta.into(),
+            run,
+        }));
         // SAFETY: run_sta<F> is the matching entry point and takes the box on success.
         match unsafe {
             CreateThread(
@@ -247,7 +266,14 @@ impl<I: Interface, A: 'static, F: Fn(A) -> Result<()>> Delegate<I, A, F> {
 pub(crate) fn handler<T: Interface + RuntimeType>(
     call: impl Fn(Option<&T>) -> Result<()> + Send + Sync + 'static,
 ) -> TypedEventHandler<DeviceWatcher, T> {
-    // SAFETY: TypedEventHandler<DeviceWatcher,T>::Invoke takes two interface pointers.
+    typed_handler(call)
+}
+
+// 蓝牙广播、GATT 通知和设备发现都绑定到创建订阅的 STA。
+pub(crate) fn typed_handler<S: Interface + RuntimeType, T: Interface + RuntimeType>(
+    call: impl Fn(Option<&T>) -> Result<()> + Send + Sync + 'static,
+) -> TypedEventHandler<S, T> {
+    // SAFETY: TypedEventHandler<S,T>::Invoke takes two interface pointers.
     // COM borrows the second one (possibly null) until this invocation returns.
     unsafe { Delegate::into_interface(move |arg: *mut c_void| call(T::from_raw_borrowed(&arg))) }
 }
@@ -274,6 +300,16 @@ mod tests {
             delegate.Invoke(None, None).unwrap_err().code(),
             E_UNEXPECTED
         );
+    }
+
+    #[test]
+    fn cold_battery_worker_can_initialize_its_own_apartment() -> Result<()> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let worker = Worker::spawn(None, move |ready| {
+            tx.send(ready).unwrap();
+        })?;
+        assert!(worker.join(Duration::from_secs(5)));
+        rx.try_recv().unwrap()
     }
 
     #[test]

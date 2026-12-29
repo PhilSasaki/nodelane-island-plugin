@@ -1,11 +1,13 @@
-//! Bluetooth battery enhancements (BLE GATT BAS 1.1, AirPods Continuity, Huawei SPP) and Xbox Wireless Adapter.
+//! Bluetooth battery enhancements (BAS 1.1, AirPods Continuity, Huawei SPP, EDIFIER GATT) and Xbox Wireless Adapter.
 
 pub(crate) mod airpods;
 pub(crate) mod bas_gatt;
+pub(crate) mod edifier;
 pub(crate) mod huawei;
 pub(crate) mod xbox;
 
 use std::{collections::BTreeMap, sync::Arc};
+use windows::Win32::Devices::Bluetooth::{BLUETOOTH_DEVICE_INFO, BluetoothGetDeviceInfo};
 
 use crate::{
     battery::Batch,
@@ -20,7 +22,7 @@ pub(crate) struct BtDeviceOverride {
     pub parts: Option<DeviceParts>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Overrides {
     /// Keyed by uppercase device `id` (container GUID or `xbox:...` or endpoint ID).
     pub by_id: BTreeMap<String, BtDeviceOverride>,
@@ -32,7 +34,12 @@ pub(crate) struct Overrides {
 }
 
 impl Overrides {
+    #[cfg(test)]
     pub fn apply(&self, base: Arc<Vec<Device>>) -> Arc<Vec<Device>> {
+        self.apply_snapshot(base.clone(), &base)
+    }
+
+    pub fn apply_snapshot(&self, base: Arc<Vec<Device>>, sampled: &[Device]) -> Arc<Vec<Device>> {
         if self.by_classic.is_empty()
             && self.by_id.is_empty()
             && self.by_mac.is_empty()
@@ -44,7 +51,14 @@ impl Overrides {
         for (idx, dev) in base.iter().enumerate() {
             let classic = dev
                 .classic_address
-                .and_then(|address| self.by_classic.get(&address));
+                .and_then(|address| self.by_classic.get(&address))
+                // watch 可能已经切到重新配对的设备，而上一批的读数仍在投递。
+                // 不能把旧分耳快照写入新容器的充电仓历史。
+                .filter(|_| {
+                    sampled
+                        .iter()
+                        .any(|old| old.id == dev.id && old.classic_address == dev.classic_address)
+                });
             let fallback = self
                 .by_id
                 .get(&dev.id.to_ascii_uppercase())
@@ -84,12 +98,26 @@ impl Overrides {
     }
 }
 
+// 设备变化后，采集队列可能仍带有旧快照。打开专用通道前只核对本机配对记录。
+fn connected_pair(address: u64) -> bool {
+    let mut info = BLUETOOTH_DEVICE_INFO {
+        dwSize: size_of::<BLUETOOTH_DEVICE_INFO>() as u32,
+        ..Default::default()
+    };
+    info.Address.Anonymous.ullLong = address;
+    // SAFETY: 缓冲区按系统结构大小初始化，地址仅来自已配对的经典蓝牙端点。
+    let result = unsafe { BluetoothGetDeviceInfo(None, &mut info) };
+    result == 0 && info.fConnected.as_bool() && info.fAuthenticated.as_bool()
+}
+
 pub(crate) fn collect_overrides(
     base: &[Device],
     airpods_monitor: &mut airpods::Monitor,
     gatt_cache: &mut bas_gatt::Cache,
     huawei_cache: Option<&mut huawei::Cache>,
+    edifier_cache: Option<&mut edifier::Monitor>,
     batch: &Batch,
+    priority: bool,
 ) -> Overrides {
     let mut out = Overrides::default();
     gatt_cache.collect(base, &mut out, batch);
@@ -97,6 +125,9 @@ pub(crate) fn collect_overrides(
     // 失败时可用旧快照展示系统电量，但不能据此发起连接。
     if let Some(cache) = huawei_cache {
         cache.collect(base, &mut out, batch);
+    }
+    if let Some(cache) = edifier_cache {
+        cache.collect(base, &mut out, batch, priority);
     }
     xbox::collect_batteries(base, &mut out);
     out

@@ -26,8 +26,9 @@
 ---@field action "connected"|"disconnected"
 
 ---@class IslandDevices
----@field list fun(refresh_battery?: boolean): IslandDevice[]?, string? # true 时开启后台采集并刷新（首次可能为空）；收到 island.devices.battery 后用 list() 读取缓存。
----@field watch fun(event?: string): IslandSubscription?, string? # Posts event (default "island.devices") when events are queued.
+---@field list fun(refresh_battery?: boolean, priority?: boolean, monitor_case?: boolean): IslandDevice[]?, string? # true 时开启后台采集，第二项指定优先查询 X5 Pro，第三项指定是否保持 X5 Pro 电量订阅。后两项仅在刷新时生效，默认 false。收到 island.devices.battery 或 island.devices.parts 时用 list() 读取缓存。
+---@field poll_cases fun(): table<string, integer> # 取走已确认的 X5 Pro 充电仓电量，按设备 ID 合并为最后有效值，即使设备刚断开也保留至取走。
+---@field watch fun(event?: string): IslandSubscription?, string? # 连接事件入队后投递 event（默认 island.devices）。在线 X5 Pro 的经典端点延迟就绪时单独投递 island.devices.classic_ready。
 ---@field poll fun(): IslandDeviceEvent[]
 local devices = {}
 

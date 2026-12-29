@@ -25,6 +25,8 @@ Third-party open-source notices for Display & Devices (devices / island.devices)
    - viper-tray (Razer Viper V3 Pro Windows HID battery timing): https://github.com/damianyoko/viper-tray — Copyright (c) 2026 Damian Yoko
 
 4. Device and protocol references (interoperability facts only):
+   - EDIFIER X5 Pro BLE identifiers and device state captures (BudsLink, muharemovic): https://github.com/maniacx/BudsLink/pull/76
+   - EDIFIER TWS status fields (EncoDeck): https://github.com/TIANLI0/EncoDeck
    - ATK N9 V2 Ultimate USB and receiver identities and Bolutek battery reports: https://v3-hub.atkgear.com/ (ATK HUB 3.2.37)
    - ATK N9 V2 Ultimate receiver HID collections: https://github.com/wushuai0802/myfinder-device-battery/issues/233
    - BatteryHub (SAPJoy device info, Nova and BaseInfo): https://github.com/krisgfx9/Wireless-Device-Battery-Monitor
