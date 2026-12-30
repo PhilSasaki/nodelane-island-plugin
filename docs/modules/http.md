@@ -48,8 +48,8 @@ end
 - `quota.tokens("codex" | "claude" | "agy")` 返回本机统计请求或 `nil, err`。点开订阅卡才启动。成功结果含累计 `total`，Codex 另有 `sessions`，Claude 和 Antigravity 有 `input`（含缓存）、`output`（含推理），Claude 可能还有统计截止日 `date`。只读 Codex 最新的 `state_*.sqlite`、Claude 的 `stats-cache.json` 或 `GEMINI_CLI_HOME`（默认 `%USERPROFILE%\.gemini`）下的 `antigravity-cli/conversations/*.db`，不返回对话。
 - CLI 和统计请求都每 200 ms 调用 `request:poll()`。等待中无返回值，成功返回 JSON 字节串，失败返回 `nil, err`。超时 15 秒，CLI 输出上限 1 MiB。结束时停止计时器；隐藏、切换设置或卸载时还要 `request:cancel()` 回收子进程或统计线程，可重复取消。
 - `quota.open_url(url)` 用系统默认浏览器打开 WorkBuddy 官网登录页，只接受 `https://www.workbuddy.cn/login?` 开头、带唯一非空 `state` 且不超过 1024 字节的登录地址。成功返回 `1`，失败返回 `nil, err`（`invalid` 或 `unavailable`）。调用方还须核对 `state` 与本次申请一致。
-- `quota.system_proxy()` 只读当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` 的 `ProxyEnable` 和 `ProxyServer`，返回规范化后的系统代理地址（如 `http://127.0.0.1:7890`；支持 `https=`、`http=`、`socks=` 项及 `http://`、`https://`、`socks5://`、`socks5h://` 前缀）；未启用、地址无效或只配置 PAC 时返回空串。插件查询额度时若返回非空地址，经该代理向固定官方地址请求，传输失败后再直连重试一次。WorkBuddy 续期可能轮换令牌，不自动重发。Magpie 始终直连本机。
-- `quota.page()` 读取 `%LOCALAPPDATA%\Island\state\quota-page`，无有效记录时无返回值。`quota.page(key)` 保存并返回 `overview`、`wallets` 或订阅页首卡的固定键（`codex`、`claude`、`agy`、`kiro`、`doubao`、`trae`、`dsh`、`workbuddy`、`traecn`、`traeintl`、`mimoplan`、`glm`、`minimax`），失败返回 `nil, err`。不保存账号标识。
+- `quota.system_proxy()` 只读当前用户注册表 `HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings` 的 `ProxyEnable` 和 `ProxyServer`，返回规范化后的系统代理地址（如 `http://127.0.0.1:7890`；支持 `https=`、`http=`、`socks=` 项及 `http://`、`https://`、`socks5://`、`socks5h://` 前缀）；未启用、地址无效或只配置 PAC 时返回空串。插件查询额度时若返回非空地址，经该代理向固定官方地址或用户为 Sub2API 指定的 HTTPS 站点请求，传输失败后再直连重试一次。WorkBuddy 续期可能轮换令牌，不自动重发。Magpie 始终直连本机。
+- `quota.page()` 读取 `%LOCALAPPDATA%\Island\state\quota-page`，无有效记录时无返回值。`quota.page(key)` 保存并返回 `overview`、`wallets` 或订阅页首卡的固定键（`codex`、`claude`、`agy`、`kiro`、`doubao`、`trae`、`dsh`、`workbuddy`、`traecn`、`traeintl`、`mimoplan`、`glm`、`minimax`、`sub2api`），失败返回 `nil, err`。不保存站点地址或账号标识。
 
 错误为 `missing`（未安装或未登录）、`invalid`（参数或数据无效）、`unavailable`（读写或查询失败）、`timeout`（超时）或 `closed`（已结束）。
 
