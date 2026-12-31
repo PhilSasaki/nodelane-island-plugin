@@ -7,7 +7,7 @@
 @author      NodeLane
 @api         1
 @min_host    0.4.16
-@icon        Sync
+@icon        ai-bridge.store/icon.png
 @tags        效率 AI 开发
 ==/IslandPlugin==
 
